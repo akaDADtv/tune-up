@@ -45,7 +45,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-static const char *DISPLAY_VERSION = "alpha 00.00.02";
+static const char *DISPLAY_VERSION = "alpha 00.00.03";
 
 /* ------------------------------------------------------------------ */
 /* Data collected by the scan                                          */
@@ -86,12 +86,6 @@ struct SourceInfo {
 	int browserFps = 0;
 	int browserW = 0;
 	int browserH = 0;
-};
-
-struct Finding {
-	std::string source;
-	std::string problem;
-	std::string fix;
 };
 
 struct ScanData {
@@ -356,40 +350,170 @@ static std::string joinNames(const std::vector<std::string> &names)
 /* ------------------------------------------------------------------ */
 /* Checks                                                              */
 
-static std::vector<Finding> runChecks(const ScanData &data, const obs_video_info &ovi, bool haveVideo)
+struct GroupDef {
+	const char *key;
+	int rank;
+	const char *severity; /* high, medium, low, info */
+	const char *one;      /* title when there is one item */
+	const char *many;     /* title when there are several; %zu is the count */
+	const char *advice;
+};
+
+/* Listed in the order they appear in the report. */
+static const GroupDef GROUP_DEFS[] = {
+	{"video_scale", 0, "high", "Canvas and output are different sizes", "Canvas and output are different sizes",
+	 "Every frame is rescaled on the GPU. If you don't need the larger canvas, set Base and Output to the same "
+	 "resolution in Settings > Video."},
+	{"cameras", 1, "medium", "1 camera stays active when it isn't shown",
+	 "%zu cameras stay active when they aren't shown",
+	 "Turn on \"Deactivate when not showing\" in each camera's properties. The camera then takes a moment to start "
+	 "when its scene is shown."},
+	{"dup_live", 2, "medium", "1 camera, page or video is loaded more than once",
+	 "%zu cameras, pages or videos are loaded more than once",
+	 "Each line is a set of separate sources pointing at the same thing, and each one runs on its own. If they "
+	 "don't need different settings or filters, keep one and use Add Existing to place it in the other scenes."},
+	{"media", 3, "medium", "1 video stays open when it isn't shown", "%zu videos stay open when they aren't shown",
+	 "Turn on \"Close file when inactive\" in each one's properties. If a hotkey or redemption shows it on demand, "
+	 "it will take a moment longer to start."},
+	{"browser", 4, "medium", "1 browser source keeps running when it isn't shown",
+	 "%zu browser sources keep running when they aren't shown",
+	 "Turn on \"Shutdown source when not visible\" for the ones that don't need to keep running. The page reloads "
+	 "each time it is shown."},
+	{"browser_heavy", 5, "low", "1 browser source is set higher than it needs to be",
+	 "%zu browser sources are set higher than they need to be",
+	 "Lower the custom FPS, or set the width and height no larger than the page needs."},
+	{"oversized", 6, "low", "1 source is much larger than it is shown",
+	 "%zu sources are much larger than they are shown",
+	 "Resize the file, page or camera output closer to the size it is shown at."},
+	{"big_images", 7, "low", "1 large image stays loaded when it isn't shown",
+	 "%zu large images stay loaded when they aren't shown",
+	 "Turn on \"Unload image when not showing\" in each one's properties. This only saves memory."},
+	{"dup_images", 8, "low", "1 large image is loaded more than once", "%zu large images are loaded more than once",
+	 "Each line is a set of separate sources using the same file. Keep one and use Add Existing to place it in the "
+	 "other scenes. This only saves memory."},
+	{"lanczos", 9, "low", "1 source uses Lanczos scale filtering", "%zu sources use Lanczos scale filtering",
+	 "Lanczos is the most expensive scale filter. Right-click the source > Scale Filtering and pick Bicubic or "
+	 "Bilinear unless you need the sharper result."},
+	{"display_capture", 10, "low", "1 Display Capture source", "%zu Display Capture sources",
+	 "Display Capture is usually the most expensive capture type. Use Game Capture for games, or Window Capture for "
+	 "a single app, where they work."},
+	{"filters", 11, "low", "1 source has four or more filters", "%zu sources have four or more filters",
+	 "Each filter runs on every frame. Remove or disable any you don't need."},
+	{"slideshow", 12, "low", "1 image slide show", "%zu image slide shows",
+	 "Slide shows hold their images in memory. Trim the list or use smaller images."},
+	{"unused", 13, "low", "1 source isn't used in any scene", "%zu sources aren't used in any scene",
+	 "They are still loaded. Remove the ones you no longer need."},
+	{"alerts", 14, "info", "1 alert or widget page keeps running in the background",
+	 "%zu alert and widget pages keep running in the background",
+	 "This is usually right. Alerts, goals and counters need to keep running to catch events, so leave "
+	 "\"Shutdown source when not visible\" off for these. They are listed so you can spot any you no longer use."},
+};
+
+struct GroupItem {
+	std::string name;
+	std::string detail;
+};
+
+struct Group {
+	const GroupDef *def = nullptr;
+	std::vector<GroupItem> items;
+};
+
+/* Images smaller than this in memory are not worth flagging. */
+static const double IMAGE_MEMORY_FLOOR = 8.0 * 1024.0 * 1024.0;
+
+static std::string lower(const std::string &in)
 {
-	std::vector<Finding> findings;
+	std::string out = in;
+	for (char &c : out) {
+		if (c >= 'A' && c <= 'Z')
+			c = (char)(c - 'A' + 'a');
+	}
+	return out;
+}
+
+/* Pages that normally have to keep running to catch events. A guess from
+ * the source name and the service it loads from, so these are listed, not
+ * hidden. */
+static bool looksLikeAlert(const SourceInfo &s)
+{
+	static const char *NAME_WORDS[] = {"alert", "follow", "sub",    "dono",      "donat",   "cheer", "raid", "host",
+					   "tts",   "goal",   "member", "superchat", "counter", "timer", "chat"};
+	static const char *SERVICES[] = {"streamelements", "streamlabs", "soundalerts", "tts.monster", "ttsmonster",
+					 "playstream",     "throne.com", "tipeee",      "botrix",      "pally.gg"};
+	const std::string name = lower(s.name);
+	for (const char *word : NAME_WORDS) {
+		if (name.find(word) != std::string::npos)
+			return true;
+	}
+	if (!s.isLocalFile) {
+		const std::string address = lower(s.target);
+		for (const char *service : SERVICES) {
+			if (address.find(service) != std::string::npos)
+				return true;
+		}
+	}
+	return false;
+}
+
+/* What to print for a source's target. Web addresses often carry private
+ * keys, so only the site name is shown for those. */
+static std::string targetLabel(const SourceInfo &s)
+{
+	if (s.id != "browser_source" || s.isLocalFile)
+		return s.target;
+	std::string t = s.target;
+	const size_t scheme = t.find("://");
+	if (scheme != std::string::npos)
+		t = t.substr(scheme + 3);
+	const size_t end = t.find_first_of("/?#");
+	if (end != std::string::npos)
+		t = t.substr(0, end);
+	return t;
+}
+
+static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &ovi, bool haveVideo)
+{
+	std::map<std::string, Group> found;
+	auto add = [&found](const char *key, const std::string &name, const std::string &detail) {
+		found[key].items.push_back({name, detail});
+	};
+
 	const double canvasFps = haveVideo && ovi.fps_den ? (double)ovi.fps_num / (double)ovi.fps_den : 0.0;
+	char buf[320];
 
 	if (haveVideo && (ovi.base_width != ovi.output_width || ovi.base_height != ovi.output_height)) {
-		char buf[256];
-		snprintf(buf, sizeof(buf),
-			 "Base canvas is %ux%u but output is %ux%u, so every frame is rescaled on the GPU.",
-			 ovi.base_width, ovi.base_height, ovi.output_width, ovi.output_height);
-		std::string fix = "If you don't need the larger canvas, set Base and Output to the same "
-				  "resolution in Settings > Video.";
-		if (ovi.scale_type == OBS_SCALE_LANCZOS)
-			fix += " The downscale filter is Lanczos, the most expensive one; Bicubic is cheaper.";
-		findings.push_back({"OBS video settings", buf, fix});
+		snprintf(buf, sizeof(buf), "Canvas %ux%u, output %ux%u%s", ovi.base_width, ovi.base_height,
+			 ovi.output_width, ovi.output_height,
+			 ovi.scale_type == OBS_SCALE_LANCZOS
+				 ? ". The downscale filter is Lanczos, the most expensive one; Bicubic is cheaper"
+				 : "");
+		add("video_scale", "OBS video settings", buf);
 	}
 
-	/* Duplicates: separate sources of the same type pointing at the same thing. */
-	std::map<std::string, std::vector<std::string>> byTarget;
+	/* Separate sources of the same type pointing at the same thing. */
+	std::map<std::string, std::vector<const SourceInfo *>> byTarget;
 	for (obs_source_t *key : data.order) {
 		const SourceInfo &s = data.sources.at(key);
-		if (s.target.empty())
-			continue;
-		byTarget[s.id + "|" + s.target].push_back(s.name);
+		if (!s.target.empty())
+			byTarget[s.id + "|" + s.target].push_back(&s);
 	}
 	for (const auto &entry : byTarget) {
-		if (entry.second.size() < 2)
+		const std::vector<const SourceInfo *> &set = entry.second;
+		if (set.size() < 2)
 			continue;
-		const std::string target = entry.first.substr(entry.first.find('|') + 1);
-		findings.push_back({joinNames(entry.second),
-				    "These are separate sources that all point at the same thing (" + target +
-					    "). Each one is loaded on its own.",
-				    "If they don't need different settings or filters, keep one and use Add Existing "
-				    "to place it in the other scenes."});
+		const SourceInfo &first = *set.front();
+		std::vector<std::string> names;
+		for (const SourceInfo *s : set)
+			names.push_back(s->name);
+		if (first.id == "image_source") {
+			const double memory = (double)first.width * (double)first.height * 4.0;
+			if (memory >= IMAGE_MEMORY_FLOOR)
+				add("dup_images", joinNames(names),
+				    targetLabel(first) + ", about " + bytesText((int64_t)memory) + " each");
+		} else {
+			add("dup_live", joinNames(names), targetLabel(first));
+		}
 	}
 
 	for (obs_source_t *key : data.order) {
@@ -415,116 +539,117 @@ static std::vector<Finding> runChecks(const ScanData &data, const obs_video_info
 			}
 		}
 
-		if (inNoScene) {
-			findings.push_back({s.name,
-					    "Not used in any scene, but it is still loaded (" + s.typeLabel + ").",
-					    "Remove it if you no longer need it."});
-		} else if (!anyVisible) {
-			findings.push_back({s.name, "Hidden in every scene it is in (" + joinNames(scenes) + ").",
-					    s.hidden == HiddenSetting::Off
-						    ? "It keeps running while hidden. Remove it, or turn on \"" +
-							      s.hiddenLabel + "\"."
-						    : "Remove it if you no longer need it."});
-		}
-
-		if (s.hidden == HiddenSetting::Off && !inNoScene && anyVisible && !inEveryScene) {
-			std::string fix = "Turn on \"" + s.hiddenLabel + "\" in the source's properties.";
-			if (s.id == "browser_source")
-				fix += " The page reloads each time it is shown, so leave it off for alerts "
-				       "or anything that must keep running in the background.";
-			findings.push_back(
-				{s.name,
-				 "Keeps running in scenes where it isn't shown (\"" + s.hiddenLabel + "\" is off).",
-				 fix});
-		}
-
+		const bool isImage = s.id == "image_source";
 		const double pixels = (double)s.width * (double)s.height;
-		const bool sizedType = s.id == "image_source" || s.id == "ffmpeg_source" || s.id == "browser_source" ||
+		const double memory = pixels * 4.0;
+		const bool worthFlagging = !isImage || memory >= IMAGE_MEMORY_FLOOR;
+
+		/* Much larger than it is ever shown. */
+		const bool sizedType = isImage || s.id == "ffmpeg_source" || s.id == "browser_source" ||
 				       s.id == "dshow_input";
-		if (sizedType && pixels > 0.0 && largestDrawn > 0.0 && pixels >= largestDrawn * 4.0) {
-			char buf[256];
-			snprintf(buf, sizeof(buf), "Source is %ux%u but the largest it is shown is about %.0fx%.0f.",
-				 s.width, s.height, largestW, largestH);
-			findings.push_back({s.name, buf,
-					    "Resize the file, page or camera output closer to the size it is "
-					    "shown at."});
+		const bool bigEnough = isImage ? memory >= IMAGE_MEMORY_FLOOR : pixels >= 1280.0 * 720.0;
+		const bool oversized = sizedType && bigEnough && largestDrawn > 0.0 && pixels >= largestDrawn * 4.0;
+		if (oversized) {
+			snprintf(buf, sizeof(buf), "%ux%u, shown at about %.0fx%.0f", s.width, s.height, largestW,
+				 largestH);
+			add("oversized", s.name, buf);
 		}
 
-		if (s.id == "image_source" && pixels * 4.0 >= 16.0 * 1024.0 * 1024.0) {
-			findings.push_back({s.name,
-					    "Large image: about " + bytesText((int64_t)(pixels * 4.0)) +
-						    " of memory while loaded.",
-					    "Use a smaller image if it isn't shown at full size."});
+		/* Still running or loaded while not on screen. */
+		const bool runsWhenHidden = s.hidden == HiddenSetting::Off && !inNoScene &&
+					    (!anyVisible || !inEveryScene);
+		if (runsWhenHidden) {
+			const std::string where = anyVisible ? "" : "hidden in every scene it is in";
+			if (s.id == "dshow_input") {
+				add("cameras", s.name, where);
+			} else if (s.id == "ffmpeg_source") {
+				add("media", s.name, where);
+			} else if (s.id == "browser_source") {
+				add(looksLikeAlert(s) ? "alerts" : "browser", s.name, where);
+			} else if (isImage && worthFlagging && !oversized) {
+				add("big_images", s.name, "about " + bytesText((int64_t)memory));
+			}
 		}
 
-		if (s.id == "slideshow" && s.fileCount > 0) {
-			findings.push_back({s.name,
-					    "Slide show with " + std::to_string(s.fileCount) + " files (" +
-						    bytesText(s.fileBytes) + " on disk).",
-					    "Slide shows hold their images in memory. Trim the list or use "
-					    "smaller images."});
-		}
+		if (inNoScene && worthFlagging)
+			add("unused", s.name, s.typeLabel);
 
-		if (s.id == "monitor_capture") {
-			findings.push_back({s.name, "Display Capture is usually the most expensive capture type.",
-					    "Use Game Capture for games, or Window Capture for a single app, "
-					    "where they work."});
-		}
+		if (s.id == "slideshow" && s.fileCount > 0)
+			add("slideshow", s.name,
+			    std::to_string(s.fileCount) + " files, " + bytesText(s.fileBytes) + " on disk");
 
-		if (anyLanczos) {
-			findings.push_back({s.name,
-					    "Scale filtering is set to Lanczos on this source in at least one scene.",
-					    "Right-click the source > Scale Filtering and pick Bicubic or Bilinear "
-					    "unless you need the sharper result."});
-		}
+		if (s.id == "monitor_capture")
+			add("display_capture", s.name, joinNames(scenes));
+
+		if (anyLanczos)
+			add("lanczos", s.name, "");
 
 		if (s.id == "browser_source") {
+			std::string heavy;
 			if (s.browserCustomFps && canvasFps > 0.0 && (double)s.browserFps > canvasFps + 0.5) {
-				char buf[160];
-				snprintf(buf, sizeof(buf), "Browser FPS is set to %d but OBS is running at %.0f FPS.",
-					 s.browserFps, canvasFps);
-				findings.push_back(
-					{s.name, buf, "Lower the custom FPS, or turn off custom frame rate."});
+				snprintf(buf, sizeof(buf), "%d FPS while OBS runs at %.0f", s.browserFps, canvasFps);
+				heavy = buf;
 			}
 			if (haveVideo &&
 			    ((uint32_t)s.browserW > ovi.base_width || (uint32_t)s.browserH > ovi.base_height)) {
-				char buf[200];
-				snprintf(buf, sizeof(buf), "Browser page is %dx%d, larger than the %ux%u canvas.",
+				snprintf(buf, sizeof(buf), "%s%dx%d page on a %ux%u canvas", heavy.empty() ? "" : "; ",
 					 s.browserW, s.browserH, ovi.base_width, ovi.base_height);
-				findings.push_back(
-					{s.name, buf, "Set the width and height no larger than it needs to be."});
+				heavy += buf;
 			}
+			if (!heavy.empty())
+				add("browser_heavy", s.name, heavy);
 		}
 
 		size_t enabledFilters = 0;
-		for (const FilterInfo &f : s.filters)
-			enabledFilters += f.enabled ? 1 : 0;
-		if (enabledFilters >= 4) {
-			findings.push_back(
-				{s.name,
-				 std::to_string(enabledFilters) + " filters are enabled. Each one runs on every frame.",
-				 "Remove or disable any you don't need."});
+		for (const FilterInfo &f : s.filters) {
+			if (f.enabled)
+				enabledFilters++;
 		}
+		if (enabledFilters >= 4)
+			add("filters", s.name, std::to_string(enabledFilters) + " filters");
 	}
 
-	return findings;
+	std::vector<Group> groups;
+	for (const GroupDef &def : GROUP_DEFS) {
+		auto hit = found.find(def.key);
+		if (hit == found.end() || hit->second.items.empty())
+			continue;
+		hit->second.def = &def;
+		groups.push_back(hit->second);
+	}
+	return groups;
 }
 
 /* ------------------------------------------------------------------ */
 /* Report                                                              */
 
-static std::string buildReport(const ScanData &data, const std::vector<Finding> &findings, const obs_video_info &ovi,
+static std::string buildReport(const ScanData &data, const std::vector<Group> &groups, const obs_video_info &ovi,
 			       bool haveVideo)
 {
 	std::string h;
 	h += "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Tune-Up report</title><style>"
-	     "body{font-family:Segoe UI,Arial,sans-serif;background:#16171b;color:#e8e8ea;margin:24px;}"
-	     "h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:28px 0 8px}"
-	     ".meta{color:#9a9ba3;font-size:13px}"
-	     "table{border-collapse:collapse;width:100%;font-size:13px}"
-	     "th,td{text-align:left;padding:7px 9px;border-bottom:1px solid #2c2d34;vertical-align:top}"
-	     "th{color:#9a9ba3;font-weight:600}"
-	     ".off{color:#ff8a4c}.on{color:#7bd389}.dim{color:#9a9ba3}"
+	     "body{font-family:Inter,Segoe UI,Arial,sans-serif;background:#0e1014;color:#e9edf2;margin:24px auto;"
+	     "max-width:980px;padding:0 20px;font-size:14px;line-height:1.45}"
+	     "h1{font-size:22px;margin:0 0 4px}"
+	     "h2{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#8c95a3;margin:26px 2px 8px}"
+	     ".meta{color:#8c95a3;font-size:13px}"
+	     ".card{background:#181c23;border-radius:12px;border-left:4px solid #14D9C4;padding:12px 15px;"
+	     "margin-bottom:9px}"
+	     ".high{border-left-color:#FF453A}.medium{border-left-color:#FF9F0A}.low{border-left-color:#FFD60A}"
+	     ".info{border-left-color:#2E9BFF}"
+	     ".row{display:flex;justify-content:space-between;gap:12px;align-items:baseline}"
+	     ".title{font-weight:600;font-size:15px}"
+	     ".tag{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;white-space:nowrap}"
+	     ".t-high{color:#FF453A}.t-medium{color:#FF9F0A}.t-low{color:#FFD60A}.t-info{color:#2E9BFF}"
+	     ".advice{color:#aab2bf;margin-top:3px}"
+	     "ul{margin:8px 0 0;padding:0;list-style:none}"
+	     "li{padding:4px 0;border-top:1px solid #232831}"
+	     "li span{color:#8c95a3}"
+	     "details{margin-top:8px}summary{cursor:pointer;color:#c9d0da}"
+	     "table{border-collapse:collapse;width:100%;font-size:13px;margin-top:8px}"
+	     "th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #232831;vertical-align:top}"
+	     "th{color:#8c95a3;font-weight:600}"
+	     ".off{color:#FF9F0A}.on{color:#3DFF7A}.dim{color:#8c95a3}"
 	     "</style></head><body>";
 
 	char when[64] = "";
@@ -547,18 +672,41 @@ static std::string buildReport(const ScanData &data, const std::vector<Finding> 
 		h += line;
 	}
 
-	h += "<h2>Things to look at (" + std::to_string(findings.size()) + ")</h2>";
-	if (findings.empty()) {
+	h += "<h2>Things to look at</h2>";
+	if (groups.empty())
 		h += "<div class=\"dim\">Nothing flagged by the settings scan.</div>";
-	} else {
-		h += "<table><tr><th>Source</th><th>What was found</th><th>What to try</th></tr>";
-		for (const Finding &f : findings)
-			h += "<tr><td>" + html(f.source) + "</td><td>" + html(f.problem) + "</td><td>" + html(f.fix) +
-			     "</td></tr>";
-		h += "</table>";
+
+	for (const Group &g : groups) {
+		const std::string sev = g.def->severity;
+		std::string title = g.items.size() == 1 ? g.def->one : g.def->many;
+		const size_t mark = title.find("%zu");
+		if (mark != std::string::npos)
+			title.replace(mark, 3, std::to_string(g.items.size()));
+
+		h += "<div class=\"card " + sev + "\"><div class=\"row\"><div class=\"title\">" + html(title) +
+		     "</div><div class=\"tag t-" + sev + "\">" + (sev == "info" ? "FYI" : html(sev)) + "</div></div>";
+		h += "<div class=\"advice\">" + html(g.def->advice) + "</div>";
+
+		std::string list = "<ul>";
+		for (const GroupItem &item : g.items) {
+			list += "<li>" + html(item.name);
+			if (!item.detail.empty())
+				list += " <span>&middot; " + html(item.detail) + "</span>";
+			list += "</li>";
+		}
+		list += "</ul>";
+
+		if (g.items.size() > 6)
+			h += "<details><summary>Show all " + std::to_string(g.items.size()) + "</summary>" + list +
+			     "</details>";
+		else
+			h += list;
+		h += "</div>";
 	}
 
-	h += "<h2>All sources</h2><table><tr><th>Source</th><th>Type</th><th>Scenes</th>"
+	h += "<h2>Everything scanned</h2><div class=\"card\"><details><summary>All " +
+	     std::to_string(data.order.size()) +
+	     " sources</summary><table><tr><th>Source</th><th>Type</th><th>Scenes</th>"
 	     "<th>Stops when hidden</th><th>Size</th><th>File size</th><th>Est. image memory</th>"
 	     "<th>Filters</th></tr>";
 	for (obs_source_t *key : data.order) {
@@ -601,7 +749,7 @@ static std::string buildReport(const ScanData &data, const std::vector<Finding> 
 		}
 		h += "</td></tr>";
 	}
-	h += "</table></body></html>";
+	h += "</table></details></div></body></html>";
 	return h;
 }
 
@@ -654,8 +802,8 @@ static void runSettingsScan(void *)
 	obs_video_info ovi = {};
 	const bool haveVideo = obs_get_video_info(&ovi);
 
-	const std::vector<Finding> findings = runChecks(data, ovi, haveVideo);
-	const std::string report = buildReport(data, findings, ovi, haveVideo);
+	const std::vector<Group> groups = runChecks(data, ovi, haveVideo);
+	const std::string report = buildReport(data, groups, ovi, haveVideo);
 
 	char *dir = obs_module_config_path("");
 	char *file = obs_module_config_path("report.html");
@@ -668,8 +816,8 @@ static void runSettingsScan(void *)
 
 	os_mkdirs(dir);
 	if (os_quick_write_utf8_file(file, report.c_str(), report.size(), false)) {
-		obs_log(LOG_INFO, "settings scan: %zu sources, %zu findings, report saved to %s", data.order.size(),
-			findings.size(), file);
+		obs_log(LOG_INFO, "settings scan: %zu sources, %zu groups, report saved to %s", data.order.size(),
+			groups.size(), file);
 		openInBrowser(file);
 	} else {
 		obs_log(LOG_ERROR, "could not write the report to %s", file);
