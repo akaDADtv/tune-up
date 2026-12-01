@@ -38,12 +38,14 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <shlwapi.h>
+#pragma comment(lib, "shlwapi.lib")
 #endif
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-static const char *DISPLAY_VERSION = "alpha 00.00.01";
+static const char *DISPLAY_VERSION = "alpha 00.00.02";
 
 /* ------------------------------------------------------------------ */
 /* Data collected by the scan                                          */
@@ -608,10 +610,36 @@ static void openInBrowser(const char *path)
 #ifdef _WIN32
 	wchar_t *wide = nullptr;
 	os_utf8_to_wcs_ptr(path, 0, &wide);
-	if (wide) {
-		ShellExecuteW(nullptr, L"open", wide, nullptr, nullptr, SW_SHOWNORMAL);
-		bfree(wide);
+	if (!wide)
+		return;
+
+	/* Opening the .html file directly uses whatever app is set for .html
+	 * files, which can be a text editor. Ask Windows for the default web
+	 * browser instead and hand it the report as a file URL. */
+	std::wstring url = L"file:///";
+	for (const wchar_t *c = wide; *c; c++) {
+		if (*c == L'\\')
+			url += L'/';
+		else if (*c == L' ')
+			url += L"%20";
+		else if (*c == L'#')
+			url += L"%23";
+		else if (*c == L'%')
+			url += L"%25";
+		else
+			url += *c;
 	}
+
+	wchar_t browser[MAX_PATH] = {};
+	DWORD size = MAX_PATH;
+	const HRESULT found = AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, L"https", L"open", browser, &size);
+	if (SUCCEEDED(found) && browser[0]) {
+		const std::wstring arg = L"\"" + url + L"\"";
+		ShellExecuteW(nullptr, L"open", browser, arg.c_str(), nullptr, SW_SHOWNORMAL);
+	} else {
+		ShellExecuteW(nullptr, L"open", wide, nullptr, nullptr, SW_SHOWNORMAL);
+	}
+	bfree(wide);
 #else
 	UNUSED_PARAMETER(path);
 #endif
