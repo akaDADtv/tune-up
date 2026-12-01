@@ -21,6 +21,13 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <util/platform.h>
 #include <plugin-support.h>
 
+#include "browser-panel.hpp"
+
+#include <QDialog>
+#include <QPointer>
+#include <QVBoxLayout>
+#include <QWidget>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -45,7 +52,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-static const char *DISPLAY_VERSION = "alpha 00.00.03";
+static const char *DISPLAY_VERSION = "alpha 00.00.04";
 
 /* ------------------------------------------------------------------ */
 /* Data collected by the scan                                          */
@@ -793,6 +800,92 @@ static void openInBrowser(const char *path)
 #endif
 }
 
+/* ------------------------------------------------------------------ */
+/* Tune-Up window                                                      */
+
+static QCef *cef = nullptr;
+static QPointer<QDialog> tuneUpWindow;
+static QPointer<QCefWidget> tuneUpBrowser;
+
+/* Turns a file path into a file:// address the built-in browser accepts. */
+static std::string fileUrl(const std::string &path)
+{
+	std::string url = !path.empty() && path[0] == '/' ? "file://" : "file:///";
+	for (const char c : path) {
+		if (c == '\\')
+			url += '/';
+		else if (c == ' ')
+			url += "%20";
+		else if (c == '#')
+			url += "%23";
+		else if (c == '%')
+			url += "%25";
+		else
+			url += c;
+	}
+	return url;
+}
+
+/* Shows the report in a Tune-Up window inside OBS, using OBS's built-in
+ * browser. Returns false when the built-in browser isn't available, so the
+ * caller can fall back to the web browser. The browser only exists while
+ * the window is open. */
+static bool showInWindow(const char *path)
+{
+	if (!cef)
+		cef = obs_browser_init_panel();
+	if (!cef)
+		return false;
+	/* Not started yet (no browser sources or docks in use). Starting it
+	 * takes a moment, so use the web browser this time. */
+	if (!cef->init_browser())
+		return false;
+
+	/* The time on the end makes the browser load the new report instead
+	 * of a remembered copy. */
+	const std::string url = fileUrl(path) + "?t=" + std::to_string((long long)time(nullptr));
+
+	if (tuneUpWindow && tuneUpBrowser) {
+		tuneUpBrowser->setURL(url);
+		tuneUpWindow->show();
+		tuneUpWindow->raise();
+		tuneUpWindow->activateWindow();
+		return true;
+	}
+
+	QWidget *mainWindow = static_cast<QWidget *>(obs_frontend_get_main_window());
+	QDialog *window = new QDialog(mainWindow);
+	window->setWindowTitle("Tune-Up");
+	window->setAttribute(Qt::WA_DeleteOnClose);
+	window->setWindowFlags(window->windowFlags() | Qt::WindowMaximizeButtonHint);
+	window->resize(1120, 820);
+
+	QCefWidget *browser = cef->create_widget(window, url);
+	if (!browser) {
+		delete window;
+		return false;
+	}
+
+	QVBoxLayout *layout = new QVBoxLayout(window);
+	layout->setContentsMargins(0, 0, 0, 0);
+	layout->addWidget(browser);
+
+	/* Close the browser as soon as the window closes so nothing keeps
+	 * running in the background. */
+	QObject::connect(window, &QDialog::finished, browser, [browser](int) { browser->closeBrowser(); });
+
+	tuneUpWindow = window;
+	tuneUpBrowser = browser;
+	window->show();
+	return true;
+}
+
+static void showReport(const char *path)
+{
+	if (!showInWindow(path))
+		openInBrowser(path);
+}
+
 static void runSettingsScan(void *)
 {
 	ScanData data;
@@ -818,7 +911,7 @@ static void runSettingsScan(void *)
 	if (os_quick_write_utf8_file(file, report.c_str(), report.size(), false)) {
 		obs_log(LOG_INFO, "settings scan: %zu sources, %zu groups, report saved to %s", data.order.size(),
 			groups.size(), file);
-		openInBrowser(file);
+		showReport(file);
 	} else {
 		obs_log(LOG_ERROR, "could not write the report to %s", file);
 	}
@@ -827,9 +920,18 @@ static void runSettingsScan(void *)
 	bfree(file);
 }
 
+/* Close the Tune-Up window while OBS is still fully running, so the
+ * built-in browser is shut down cleanly before OBS exits. */
+static void onFrontendEvent(enum obs_frontend_event event, void *)
+{
+	if (event == OBS_FRONTEND_EVENT_EXIT && tuneUpWindow)
+		tuneUpWindow->close();
+}
+
 bool obs_module_load(void)
 {
-	obs_frontend_add_tools_menu_item("Tune-Up: Run Settings Scan", runSettingsScan, nullptr);
+	obs_frontend_add_event_callback(onFrontendEvent, nullptr);
+	obs_frontend_add_tools_menu_item("Tune-Up", runSettingsScan, nullptr);
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s, %s)", PLUGIN_VERSION, DISPLAY_VERSION);
 	return true;
 }
