@@ -19,13 +19,19 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 #include <util/platform.h>
+#include <util/source-profiler.h>
 #include <plugin-support.h>
 
 #include "browser-panel.hpp"
 #include "tuneup-bridge.hpp"
 
+#include <QApplication>
 #include <QDialog>
+#include <QHBoxLayout>
+#include <QLabel>
 #include <QPointer>
+#include <QProgressBar>
+#include <QPushButton>
 #include <QString>
 #include <QStringList>
 #include <QTimer>
@@ -36,6 +42,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <cmath>
 #include <cstdint>
 #include <ctime>
+#include <cwchar>
 #include <map>
 #include <set>
 #include <string>
@@ -52,13 +59,16 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <windows.h>
 #include <shellapi.h>
 #include <shlwapi.h>
+#include <tlhelp32.h>
+#include <psapi.h>
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "psapi.lib")
 #endif
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-static const char *DISPLAY_VERSION = "beta 00.01.01";
+static const char *DISPLAY_VERSION = "beta 00.02.00";
 
 /* ------------------------------------------------------------------ */
 /* Data collected by the scan                                          */
@@ -671,6 +681,262 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 }
 
 /* ------------------------------------------------------------------ */
+/* Test results                                                        */
+
+/* What one source cost to draw in one scene, averaged over the scene. */
+struct SourceCost {
+	std::string name;
+	std::string type;
+	double cpuMs = 0.0; /* running totals while measuring, averages once the scene is done */
+	double gpuMs = 0.0;
+	int samples = 0;
+};
+
+struct SceneResult {
+	std::string name;
+	int samples = 0;
+	double obsCpu = 0.0; /* OBS's share of the whole CPU, percent */
+	double pcCpu = 0.0;  /* everything on the PC, percent */
+	double pcCpuPeak = 0.0;
+	double browserCpu = 0.0;
+	double ramUsed = 0.0; /* percent of the PC's memory in use */
+	double obsMemory = 0.0;
+	double browserMemory = 0.0;
+	double fps = 0.0;
+	double frameMs = 0.0;
+	bool havePc = false;      /* PC-wide CPU could be read */
+	bool haveBrowser = false; /* browser helper programs could be read */
+	uint32_t frames = 0;
+	uint32_t missed = 0;
+	std::map<std::string, SourceCost> sources; /* by source id */
+};
+
+struct TestResult {
+	bool valid = false;
+	bool stopped = false;
+	std::string when;
+	int secondsPerScene = 0;
+	size_t scenesPlanned = 0;
+	double targetFps = 0.0;
+	std::vector<SceneResult> scenes;
+};
+
+/* The most recent test. Kept until OBS closes. */
+static TestResult lastTest;
+
+/* Seconds measured in each scene. Chosen on the report page. */
+static int testSeconds = 30;
+
+/* Seconds to wait after switching to a scene before measuring it, so the
+ * transition and sources that are just starting don't count. */
+static const int SETTLE_SECONDS = 3;
+
+static std::string num(double value, int decimals)
+{
+	char buf[48];
+	snprintf(buf, sizeof(buf), "%.*f", decimals, value);
+	return buf;
+}
+
+/* Date and time as shown in the report, such as 12.26.26 9:15am. */
+static std::string stampText()
+{
+	const time_t now = time(nullptr);
+	struct tm *local = localtime(&now);
+	if (!local)
+		return "";
+	int hour = local->tm_hour % 12;
+	if (hour == 0)
+		hour = 12;
+	char buf[64];
+	snprintf(buf, sizeof(buf), "%02d.%02d.%02d %d:%02d%s", local->tm_mon + 1, local->tm_mday, local->tm_year % 100,
+		 hour, local->tm_min, local->tm_hour < 12 ? "am" : "pm");
+	return buf;
+}
+
+/* Draw cost of the hidden sources in one scene, in ms per frame. */
+static double hiddenCost(const SceneResult &scene, size_t *count)
+{
+	double total = 0.0;
+	for (const auto &entry : scene.sources) {
+		if (hiddenUuids.count(entry.first) == 0)
+			continue;
+		total += entry.second.cpuMs + entry.second.gpuMs;
+		if (count)
+			(*count)++;
+	}
+	return total;
+}
+
+/* The scene where hidden sources cost the most. Returns false when no
+ * hidden source was on screen during the test. */
+static bool worstHiddenCost(double &ms, std::string &sceneName)
+{
+	ms = 0.0;
+	bool any = false;
+	for (const SceneResult &scene : lastTest.scenes) {
+		size_t count = 0;
+		const double cost = hiddenCost(scene, &count);
+		if (count == 0)
+			continue;
+		if (!any || cost > ms) {
+			ms = cost;
+			sceneName = scene.name;
+		}
+		any = true;
+	}
+	return any;
+}
+
+static const char *levelClass(double value, double medium, double high)
+{
+	if (value >= high)
+		return "t-high";
+	if (value >= medium)
+		return "t-medium";
+	return "";
+}
+
+static std::string statTile(const std::string &value, const std::string &label, const char *cls)
+{
+	return "<div class=\"stat\"><div class=\"v " + std::string(cls) + "\">" + value + "</div><div class=\"l\">" +
+	       html(label) + "</div></div>";
+}
+
+/* The "Last test" part of the report. */
+static std::string buildTestResults()
+{
+	const TestResult &t = lastTest;
+	if (!t.valid || t.scenes.empty())
+		return "";
+
+	const double count = (double)t.scenes.size();
+	double obsCpu = 0.0, pcCpu = 0.0, pcPeak = 0.0, browserCpu = 0.0, ram = 0.0, obsMemory = 0.0;
+	double browserMemory = 0.0, fps = 0.0, frameMs = 0.0, frameWorst = 0.0;
+	uint64_t frames = 0, missed = 0;
+	bool havePc = true, haveBrowser = true;
+	for (const SceneResult &s : t.scenes) {
+		obsCpu += s.obsCpu;
+		pcCpu += s.pcCpu;
+		pcPeak = std::max(pcPeak, s.pcCpuPeak);
+		browserCpu += s.browserCpu;
+		ram += s.ramUsed;
+		obsMemory = std::max(obsMemory, s.obsMemory);
+		browserMemory = std::max(browserMemory, s.browserMemory);
+		fps += s.fps;
+		frameMs += s.frameMs;
+		frameWorst = std::max(frameWorst, s.frameMs);
+		frames += s.frames;
+		missed += s.missed;
+		havePc = havePc && s.havePc;
+		haveBrowser = haveBrowser && s.haveBrowser;
+	}
+	obsCpu /= count;
+	pcCpu /= count;
+	browserCpu /= count;
+	ram /= count;
+	fps /= count;
+	frameMs /= count;
+	const double missedPct = frames ? 100.0 * (double)missed / (double)frames : 0.0;
+	const double budgetMs = t.targetFps > 0.0 ? 1000.0 / t.targetFps : 0.0;
+
+	std::string h =
+		"<h2>Last test</h2><div class=\"card\"><div class=\"title\">Offline test</div><div class=\"advice\">" +
+		html(t.when) + " &middot; " + std::to_string(t.scenes.size()) +
+		(t.scenes.size() == 1 ? " scene" : " scenes") + " measured for " + std::to_string(t.secondsPerScene) +
+		" seconds each";
+	if (t.stopped)
+		h += " &middot; stopped early, " + std::to_string(t.scenesPlanned - t.scenes.size()) + " of " +
+		     std::to_string(t.scenesPlanned) + " scenes not measured";
+	h += "</div><div class=\"stats\">";
+
+	if (havePc)
+		h += statTile(num(pcCpu, 0) + "%", "PC CPU, peak " + num(pcPeak, 0) + "%", levelClass(pcPeak, 80, 92));
+	h += statTile(num(obsCpu, 1) + "%", "OBS CPU", "");
+	if (haveBrowser)
+		h += statTile(num(browserCpu, 1) + "%", "Browser sources and docks CPU", "");
+	h += statTile(num(ram, 0) + "%", "PC memory in use", levelClass(ram, 85, 93));
+	h += statTile(html(bytesText((int64_t)obsMemory)), "OBS memory", "");
+	if (haveBrowser)
+		h += statTile(html(bytesText((int64_t)browserMemory)), "Browser sources and docks memory", "");
+	h += statTile(num(fps, 1), "FPS", t.targetFps > 0.0 && fps < t.targetFps - 1.0 ? "t-medium" : "");
+	std::string frameLabel = "ms to draw a frame";
+	if (budgetMs > 0.0)
+		frameLabel += ", of " + num(budgetMs, 1) + " available";
+	h += statTile(num(frameMs, 1), frameLabel, budgetMs > 0.0 ? levelClass(frameWorst / budgetMs, 0.5, 0.8) : "");
+	h += statTile(num(missedPct, 1) + "%", "Frames missed (rendering lag)", levelClass(missedPct, 1.0, 5.0));
+	h += "</div>";
+
+	double hiddenMs = 0.0;
+	std::string hiddenScene;
+	if (worstHiddenCost(hiddenMs, hiddenScene))
+		h += "<div class=\"advice\">Hidden sources: up to " + num(hiddenMs, 2) + " ms per frame, in " +
+		     html(hiddenScene) + ".</div>";
+
+	h += "<div class=\"advice\">Not measured in an offline test: the encoder and the network. GPU usage is not "
+	     "measured yet. Browser sources do most of their work in separate helper programs, so their draw cost "
+	     "below is only part of what they use.</div>";
+
+	/* Heaviest scenes first. */
+	std::vector<const SceneResult *> order;
+	for (const SceneResult &s : t.scenes)
+		order.push_back(&s);
+	std::stable_sort(order.begin(), order.end(),
+			 [](const SceneResult *a, const SceneResult *b) { return a->frameMs > b->frameMs; });
+
+	h += "<table id=\"sceneTable\"><tr><th>Scene</th><th>Draw time</th><th>Frames missed</th><th>OBS CPU</th>";
+	if (havePc)
+		h += "<th>PC CPU</th>";
+	h += "<th>Heaviest sources to draw (ms per frame)</th></tr>";
+
+	size_t row = 0;
+	for (const SceneResult *s : order) {
+		const double scenePct = s->frames ? 100.0 * (double)s->missed / (double)s->frames : 0.0;
+		h += row >= 8 ? "<tr class=\"more\">" : "<tr>";
+		h += "<td>" + html(s->name) + "</td><td class=\"" +
+		     std::string(budgetMs > 0.0 ? levelClass(s->frameMs / budgetMs, 0.5, 0.8) : "") + "\">" +
+		     num(s->frameMs, 1) + " ms</td><td class=\"" + levelClass(scenePct, 1.0, 5.0) + "\">" +
+		     num(scenePct, 1) + "%</td><td>" + num(s->obsCpu, 1) + "%</td>";
+		if (havePc)
+			h += "<td class=\"" + std::string(levelClass(s->pcCpuPeak, 80, 92)) + "\">" + num(s->pcCpu, 0) +
+			     "%</td>";
+
+		std::vector<std::pair<std::string, const SourceCost *>> costs;
+		for (const auto &entry : s->sources) {
+			if (hiddenUuids.count(entry.first) == 0)
+				costs.push_back({entry.first, &entry.second});
+		}
+		std::stable_sort(costs.begin(), costs.end(), [](const auto &a, const auto &b) {
+			return a.second->cpuMs + a.second->gpuMs > b.second->cpuMs + b.second->gpuMs;
+		});
+
+		h += "<td>";
+		size_t shown = 0;
+		for (const auto &entry : costs) {
+			const double ms = entry.second->cpuMs + entry.second->gpuMs;
+			if (shown >= 3 || ms < 0.05)
+				break;
+			if (shown)
+				h += "<br>";
+			h += "<span data-uuids=\"" + html(entry.first) + "\" data-scenes=\"" + html(s->name) +
+			     "\"><a class=\"src\">" + html(entry.second->name) + "</a> <span class=\"dim\">" +
+			     num(ms, 2) + "</span></span>";
+			shown++;
+		}
+		if (shown == 0)
+			h += "<span class=\"dim\">nothing over 0.05</span>";
+		h += "</td></tr>";
+		row++;
+	}
+	h += "</table>";
+	if (order.size() > 8)
+		h += "<button id=\"moreScenes\" class=\"plain\">Show all " + std::to_string(order.size()) +
+		     " scenes</button>";
+	h += "</div>";
+	return h;
+}
+
+/* ------------------------------------------------------------------ */
 /* Report                                                              */
 
 /* True when changing the scene would change a running stream or recording. */
@@ -720,20 +986,32 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 	     "body.inobs a.src{cursor:pointer;border-bottom:1px dotted #5b6472}"
 	     "body.inobs a.src:hover{color:#14D9C4;border-bottom-color:#14D9C4}"
 	     ".where{color:#8c95a3;font-size:12.5px;margin-top:2px}"
+	     ".stats{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 4px}"
+	     ".stat{background:#11141a;border-radius:9px;padding:8px 12px;min-width:112px;flex:1}"
+	     ".stat .v{font-size:19px;font-weight:700;color:#2E9BFF}.stat .l{color:#8c95a3;font-size:12px}"
+	     ".stat .v.t-high,td.t-high{color:#FF453A}.stat .v.t-medium,td.t-medium{color:#FF9F0A}"
+	     "tr.more{display:none}table.all tr.more{display:table-row}"
+	     ".plain,.go{background:none;border:1px solid #2a303a;color:#c9d0da;border-radius:7px;"
+	     "padding:4px 12px;font-size:13px;cursor:pointer;margin-top:8px}"
+	     ".plain:hover{border-color:#14D9C4;color:#14D9C4}"
+	     ".go{background:#14D9C4;border-color:#14D9C4;color:#06211e;font-weight:700;margin-top:0;"
+	     "padding:7px 16px}.go:disabled{opacity:.4;cursor:default}"
+	     "#testCard{display:none}body.inobs #testCard{display:block}"
+	     "select{background:#11141a;color:#e9edf2;border:1px solid #2a303a;border-radius:7px;padding:5px 8px;"
+	     "font-size:13px}label.per{color:#8c95a3;font-size:13px;white-space:nowrap}"
 	     "</style></head><body data-live=\"";
 	/* Switching scenes would change what viewers see, so the report says
 	 * so instead when a stream or recording is running without Studio Mode. */
 	h += blocksSceneSwitch() ? "1" : "0";
-	h += "\">";
-
-	char when[64] = "";
-	const time_t now = time(nullptr);
-	struct tm *local = localtime(&now);
-	if (local)
-		strftime(when, sizeof(when), "%m.%d.%y %H:%M", local);
+	/* An offline test switches scenes, so it can't run during a stream or
+	 * recording. */
+	h += "\" data-busy=\"";
+	h += obs_frontend_streaming_active() || obs_frontend_recording_active() ? "1" : "0";
+	h += "\" data-scenecount=\"" + std::to_string(data.sceneCount) + "\" data-settle=\"" +
+	     std::to_string(SETTLE_SECONDS) + "\">";
 
 	h += "<h1>Tune-Up report</h1><div class=\"meta\">Settings scan &middot; " + std::string(DISPLAY_VERSION) +
-	     " &middot; " + when + "</div>";
+	     " &middot; " + html(stampText()) + "</div>";
 
 	char line[256];
 	if (haveVideo) {
@@ -758,6 +1036,27 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 		auto hit = scenesByUuid.find(first);
 		return hit == scenesByUuid.end() ? std::string() : hit->second;
 	};
+
+	/* The test. Only shown inside OBS, where the button can do something. */
+	h += "<div id=\"testCard\"><h2>Test</h2><div class=\"card\"><div class=\"row\"><div><div class=\"title\">"
+	     "Offline Test</div><div class=\"advice\">Switches through all " +
+	     std::to_string(data.sceneCount) +
+	     " scenes and measures each one, about <b id=\"est\"></b> in total. Anything set to react to a scene "
+	     "change will run while it does.</div></div><div class=\"right\"><label class=\"per\">Time per scene "
+	     "<select id=\"per\">";
+	static const int CHOICES[] = {15, 30, 60, 120};
+	static const char *CHOICE_LABELS[] = {"15 seconds", "30 seconds", "1 minute", "2 minutes"};
+	for (size_t i = 0; i < 4; i++) {
+		h += "<option value=\"" + std::to_string(CHOICES[i]) + "\"";
+		if (CHOICES[i] == testSeconds)
+			h += " selected";
+		h += ">" + std::string(CHOICE_LABELS[i]) + "</option>";
+	}
+	h += "</select></label><button id=\"offline\" class=\"go\">Offline Test</button></div></div>"
+	     "<div id=\"busyNote\" class=\"where\" style=\"display:none\">Stop your stream or recording to run an "
+	     "Offline Test.</div></div></div>";
+
+	h += buildTestResults();
 
 	h += "<h2>Things to look at</h2>";
 	if (groups.empty())
@@ -887,10 +1186,17 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 		}
 	}
 
+	std::string hiddenImpact;
+	double hiddenMs = 0.0;
+	std::string hiddenScene;
+	if (lastTest.valid && worstHiddenCost(hiddenMs, hiddenScene))
+		hiddenImpact = " <span class=\"dim\">&middot; hidden sources cost up to " + num(hiddenMs, 2) +
+			       " ms per frame in the last test</span>";
+
 	h += "<h2>Hidden</h2><div class=\"card\"><details><summary>Hidden cards and sources (<b class=\"n\" "
 	     "id=\"hiddenCount\">" +
-	     std::to_string(hiddenCount + hiddenCardTitles.size()) +
-	     "</b>)</summary><div class=\"advice\">Hidden cards and sources are left out of the report. Show puts "
+	     std::to_string(hiddenCount + hiddenCardTitles.size()) + "</b>)" + hiddenImpact +
+	     "</summary><div class=\"advice\">Hidden cards and sources are left out of the report. Show puts "
 	     "one back.</div><ul id=\"hiddenList\">";
 	for (const auto &entry : hiddenCardTitles) {
 		h += "<li data-card=\"" + html(entry.first) + "\"><button class=\"unhidecard\">Show</button>" +
@@ -908,9 +1214,20 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 	/* Hide and Show buttons. They only work inside the Tune-Up window in
 	 * OBS, where the plug-in reads the page title as a message. */
 	h += "<script>(function(){"
+	     "var ms=document.getElementById('moreScenes');"
+	     "if(ms)ms.addEventListener('click',function(){document.getElementById('sceneTable').className='all';"
+	     "ms.style.display='none';});"
 	     "if(location.search.indexOf('inobs=1')<0)return;"
 	     "document.body.classList.add('inobs');"
 	     "var seq=0;function send(cmd,ids){seq++;document.title='tuneup|'+cmd+'|'+ids+'|'+seq;}"
+	     "var per=document.getElementById('per'),go=document.getElementById('offline');"
+	     "function est(){var n=parseInt(document.body.getAttribute('data-scenecount'),10)||0;"
+	     "var s=n*(parseInt(per.value,10)+parseInt(document.body.getAttribute('data-settle'),10));"
+	     "document.getElementById('est').textContent=s<90?s+' seconds':Math.round(s/60)+' minutes';}"
+	     "per.addEventListener('change',est);est();"
+	     "if(document.body.getAttribute('data-busy')==='1'){go.disabled=true;"
+	     "document.getElementById('busyNote').style.display='block';}"
+	     "go.addEventListener('click',function(){if(!go.disabled){go.disabled=true;send('offline',per.value);}});"
 	     "function num(id,d){var e=document.getElementById(id);e.textContent=String(Math.max(0,"
 	     "parseInt(e.textContent,10)+d));}"
 	     "function refresh(card){var n=card.querySelectorAll('li').length;"
@@ -1168,6 +1485,442 @@ static void goToSource(const std::string &uuid)
 	obs_frontend_source_list_free(&scenes);
 }
 
+/* ------------------------------------------------------------------ */
+/* Offline test                                                        */
+
+/* Reads what OBS itself can't report: how busy the whole PC is, and what
+ * the browser helper programs (browser sources and docks) are using. */
+struct PcSampler {
+	bool haveCpu = false;
+	bool haveBrowser = false;
+	double cpu = 0.0;
+	double browserCpu = 0.0;
+	double browserMemory = 0.0;
+
+#ifdef _WIN32
+	uint64_t lastIdle = 0;
+	uint64_t lastTotal = 0;
+	bool primed = false;
+	uint64_t lastWall = 0;
+	std::map<unsigned long, uint64_t> lastTimes;
+
+	static uint64_t ticks(const FILETIME &t)
+	{
+		return ((uint64_t)t.dwHighDateTime << 32) | (uint64_t)t.dwLowDateTime;
+	}
+
+	void sample()
+	{
+		haveCpu = false;
+		haveBrowser = false;
+
+		FILETIME idleTime, kernelTime, userTime;
+		if (GetSystemTimes(&idleTime, &kernelTime, &userTime)) {
+			const uint64_t idle = ticks(idleTime);
+			const uint64_t total = ticks(kernelTime) + ticks(userTime);
+			if (primed && total > lastTotal) {
+				const double span = (double)(total - lastTotal);
+				cpu = 100.0 * (1.0 - (double)(idle - lastIdle) / span);
+				cpu = std::max(0.0, std::min(100.0, cpu));
+				haveCpu = true;
+			}
+			lastIdle = idle;
+			lastTotal = total;
+		}
+
+		const uint64_t wall = os_gettime_ns();
+		std::map<unsigned long, uint64_t> times;
+		double memory = 0.0;
+		const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+		if (snapshot != INVALID_HANDLE_VALUE) {
+			const DWORD self = GetCurrentProcessId();
+			PROCESSENTRY32W entry = {};
+			entry.dwSize = sizeof(entry);
+			if (Process32FirstW(snapshot, &entry)) {
+				do {
+					if (entry.th32ParentProcessID != self ||
+					    _wcsicmp(entry.szExeFile, L"obs-browser-page.exe") != 0)
+						continue;
+					const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+									   entry.th32ProcessID);
+					if (!process)
+						continue;
+					FILETIME created, exited, kernel, user;
+					if (GetProcessTimes(process, &created, &exited, &kernel, &user))
+						times[(unsigned long)entry.th32ProcessID] = ticks(kernel) + ticks(user);
+					PROCESS_MEMORY_COUNTERS counters = {};
+					counters.cb = sizeof(counters);
+					if (GetProcessMemoryInfo(process, &counters, sizeof(counters)))
+						memory += (double)counters.WorkingSetSize;
+					CloseHandle(process);
+				} while (Process32NextW(snapshot, &entry));
+			}
+			CloseHandle(snapshot);
+
+			if (primed && wall > lastWall) {
+				uint64_t used = 0;
+				for (const auto &now : times) {
+					const auto before = lastTimes.find(now.first);
+					if (before != lastTimes.end() && now.second >= before->second)
+						used += now.second - before->second;
+				}
+				/* Process times are in 100 ns steps. */
+				const double span = (double)(wall - lastWall) / 100.0;
+				const int cores = std::max(1, os_get_logical_cores());
+				browserCpu = 100.0 * (double)used / (span * (double)cores);
+				browserMemory = memory;
+				haveBrowser = true;
+			}
+			lastTimes = times;
+		}
+		lastWall = wall;
+		primed = true;
+	}
+#else
+	void sample() {}
+#endif
+};
+
+struct TestState {
+	bool running = false;
+	std::vector<obs_source_t *> scenes; /* each one holds a reference */
+	obs_source_t *original = nullptr;
+	size_t index = 0;
+	int elapsed = 0;      /* seconds in the current scene */
+	int totalElapsed = 0; /* seconds since the test started */
+	os_cpu_usage_info_t *cpu = nullptr;
+	PcSampler pc;
+	uint32_t startFrames = 0;
+	uint32_t startMissed = 0;
+	SceneResult current;
+	TestResult result;
+	QPointer<QDialog> dialog;
+	QPointer<QProgressBar> bar;
+	QPointer<QLabel> timeLeft;
+	QPointer<QLabel> sceneStatus;
+	QPointer<QTimer> timer;
+};
+
+static TestState test;
+
+static void activeSourceEnum(obs_source_t *, obs_source_t *child, void *param)
+{
+	auto *list = static_cast<std::vector<obs_source_t *> *>(param);
+	if (child && obs_source_get_type(child) == OBS_SOURCE_TYPE_INPUT &&
+	    std::find(list->begin(), list->end(), child) == list->end())
+		list->push_back(child);
+}
+
+/* One second's worth of numbers for the scene being measured. */
+static void takeSample(double obsCpu)
+{
+	SceneResult &r = test.current;
+	r.samples++;
+	r.obsCpu += obsCpu;
+	if (test.pc.haveCpu) {
+		r.havePc = true;
+		r.pcCpu += test.pc.cpu;
+		r.pcCpuPeak = std::max(r.pcCpuPeak, test.pc.cpu);
+	}
+	if (test.pc.haveBrowser) {
+		r.haveBrowser = true;
+		r.browserCpu += test.pc.browserCpu;
+		r.browserMemory += test.pc.browserMemory;
+	}
+	const double totalMemory = (double)os_get_sys_total_size();
+	if (totalMemory > 0.0)
+		r.ramUsed += 100.0 * (1.0 - (double)os_get_sys_free_size() / totalMemory);
+	r.obsMemory += (double)os_get_proc_resident_size();
+	r.fps += obs_get_active_fps();
+	r.frameMs += (double)obs_get_average_frame_time_ns() / 1000000.0;
+
+	std::vector<obs_source_t *> active;
+	obs_source_enum_active_tree(test.scenes[test.index], activeSourceEnum, &active);
+	for (obs_source_t *source : active) {
+		profiler_result_t cost;
+		if (!source_profiler_fill_result(source, &cost))
+			continue;
+		const std::string uuid = safe(obs_source_get_uuid(source));
+		if (uuid.empty())
+			continue;
+		SourceCost &c = r.sources[uuid];
+		if (c.samples == 0) {
+			c.name = safe(obs_source_get_name(source));
+			c.type = typeLabelFor(safe(obs_source_get_unversioned_id(source)), source);
+		}
+		c.samples++;
+		c.cpuMs += (double)(cost.tick_avg + cost.render_sum) / 1000000.0;
+		c.gpuMs += (double)cost.render_gpu_sum / 1000000.0;
+	}
+}
+
+/* Turns the running totals into averages and stores the scene. */
+static void finishScene()
+{
+	SceneResult &r = test.current;
+	if (r.samples > 0) {
+		const double n = (double)r.samples;
+		r.obsCpu /= n;
+		r.pcCpu /= n;
+		r.browserCpu /= n;
+		r.browserMemory /= n;
+		r.ramUsed /= n;
+		r.obsMemory /= n;
+		r.fps /= n;
+		r.frameMs /= n;
+		for (auto &entry : r.sources) {
+			/* Averaged over the whole scene, so a source that was only
+			 * on screen for part of it counts for that part. */
+			entry.second.cpuMs /= n;
+			entry.second.gpuMs /= n;
+		}
+		r.frames = obs_get_total_frames() - test.startFrames;
+		r.missed = obs_get_lagged_frames() - test.startMissed;
+		test.result.scenes.push_back(r);
+	}
+	test.current = SceneResult();
+}
+
+static void beginScene()
+{
+	obs_source_t *scene = test.scenes[test.index];
+	test.current = SceneResult();
+	test.current.name = safe(obs_source_get_name(scene));
+	test.elapsed = 0;
+	obs_frontend_set_current_scene(scene);
+}
+
+static void updateProgress()
+{
+	const int perScene = SETTLE_SECONDS + test.result.secondsPerScene;
+	const int total = perScene * (int)test.scenes.size();
+	const int left = std::max(0, total - test.totalElapsed);
+	if (test.bar) {
+		test.bar->setRange(0, total);
+		test.bar->setValue(std::min(total, test.totalElapsed));
+	}
+	if (test.timeLeft)
+		test.timeLeft->setText(QString("%1:%2 left").arg(left / 60).arg(left % 60, 2, 10, QChar('0')));
+	if (test.sceneStatus && test.index < test.scenes.size()) {
+		QString name = QString::fromUtf8(obs_source_get_name(test.scenes[test.index]));
+		if (name.size() > 34)
+			name = name.left(33) + QString::fromUtf8("\xE2\x80\xA6");
+		test.sceneStatus->setText(
+			QString("Scene %1 of %2: %3").arg(test.index + 1).arg(test.scenes.size()).arg(name));
+	}
+}
+
+/* Ends the test, puts OBS back on the scene it started on and shows the
+ * report. Anything measured so far is kept. */
+static void finishTest(bool stopped, bool showResults)
+{
+	if (!test.running)
+		return;
+	test.running = false;
+
+	if (test.timer)
+		test.timer->stop();
+
+	source_profiler_gpu_enable(false);
+	source_profiler_enable(false);
+	if (test.cpu) {
+		os_cpu_usage_info_destroy(test.cpu);
+		test.cpu = nullptr;
+	}
+
+	if (test.original) {
+		if (showResults)
+			obs_frontend_set_current_scene(test.original);
+		obs_source_release(test.original);
+		test.original = nullptr;
+	}
+	for (obs_source_t *scene : test.scenes)
+		obs_source_release(scene);
+	test.scenes.clear();
+
+	test.result.stopped = stopped;
+	test.result.valid = !test.result.scenes.empty();
+	if (test.result.valid)
+		lastTest = test.result;
+	obs_log(LOG_INFO, "offline test %s: %zu of %zu scenes measured", stopped ? "stopped" : "finished",
+		test.result.scenes.size(), test.result.scenesPlanned);
+	test.result = TestResult();
+	test.current = SceneResult();
+
+	if (test.dialog) {
+		test.dialog->hide();
+		test.dialog->deleteLater();
+	}
+
+	if (showResults) {
+		if (tuneUpWindow)
+			QTimer::singleShot(0, tuneUpWindow, []() { runSettingsScan(nullptr); });
+		else
+			runSettingsScan(nullptr);
+	}
+}
+
+static void onTestTick()
+{
+	if (!test.running)
+		return;
+
+	test.elapsed++;
+	test.totalElapsed++;
+
+	/* Read every second, including while a scene settles, so each reading
+	 * covers one second. */
+	const double obsCpu = test.cpu ? os_cpu_usage_info_query(test.cpu) : 0.0;
+	test.pc.sample();
+
+	if (test.elapsed == SETTLE_SECONDS) {
+		test.startFrames = obs_get_total_frames();
+		test.startMissed = obs_get_lagged_frames();
+	} else if (test.elapsed > SETTLE_SECONDS) {
+		takeSample(obsCpu);
+	}
+
+	if (test.elapsed >= SETTLE_SECONDS + test.result.secondsPerScene) {
+		finishScene();
+		test.index++;
+		if (test.index >= test.scenes.size()) {
+			finishTest(false, true);
+			return;
+		}
+		beginScene();
+	}
+	updateProgress();
+}
+
+static QWidget *stageRow(QWidget *parent, const char *dotColor, const char *name, QLabel *status)
+{
+	QWidget *row = new QWidget(parent);
+	QHBoxLayout *layout = new QHBoxLayout(row);
+	layout->setContentsMargins(0, 0, 0, 0);
+	layout->setSpacing(10);
+	QLabel *dot = new QLabel(QString::fromUtf8("\xE2\x97\x8F"), row);
+	dot->setStyleSheet(QString("color:%1;font-size:13px;").arg(dotColor));
+	QLabel *label = new QLabel(name, row);
+	status->setParent(row);
+	status->setStyleSheet("color:#8c95a3;");
+	layout->addWidget(dot);
+	layout->addWidget(label);
+	layout->addStretch(1);
+	layout->addWidget(status);
+	return row;
+}
+
+static void showProgressWindow()
+{
+	QWidget *parent = tuneUpWindow ? static_cast<QWidget *>(tuneUpWindow.data())
+				       : static_cast<QWidget *>(obs_frontend_get_main_window());
+	QDialog *dialog = new QDialog(parent);
+	dialog->setWindowTitle("Tune-Up");
+	dialog->setModal(true);
+	dialog->setFixedWidth(480);
+	dialog->setStyleSheet("QDialog{background:#181c23;}"
+			      "QLabel{color:#e9edf2;font-size:14px;}"
+			      "QProgressBar{background:#232831;border:none;border-radius:5px;max-height:10px;"
+			      "min-height:10px;}"
+			      "QProgressBar::chunk{background:#14D9C4;border-radius:5px;}"
+			      "QPushButton{background:transparent;color:#e9edf2;border:1px solid #2a303a;"
+			      "border-radius:8px;padding:7px 18px;font-size:14px;font-weight:600;}"
+			      "QPushButton:hover{border-color:#14D9C4;color:#14D9C4;}");
+
+	QVBoxLayout *layout = new QVBoxLayout(dialog);
+	layout->setContentsMargins(22, 20, 22, 20);
+	layout->setSpacing(12);
+
+	QHBoxLayout *top = new QHBoxLayout();
+	QLabel *title = new QLabel("Offline test running", dialog);
+	title->setStyleSheet("font-size:18px;font-weight:700;");
+	QLabel *timeLeft = new QLabel(dialog);
+	timeLeft->setStyleSheet("color:#8c95a3;");
+	top->addWidget(title);
+	top->addStretch(1);
+	top->addWidget(timeLeft);
+	layout->addLayout(top);
+
+	QProgressBar *bar = new QProgressBar(dialog);
+	bar->setTextVisible(false);
+	layout->addWidget(bar);
+
+	QLabel *sceneStatus = new QLabel(dialog);
+	layout->addWidget(stageRow(dialog, "#3DFF7A", "Settings scan", new QLabel("Done")));
+	layout->addWidget(stageRow(dialog, "#14D9C4", "Measuring scenes", sceneStatus));
+	layout->addWidget(stageRow(dialog, "#4a505c", "Building report", new QLabel("Waiting")));
+
+	QHBoxLayout *bottom = new QHBoxLayout();
+	QPushButton *stop = new QPushButton("Stop test", dialog);
+	stop->setAutoDefault(false);
+	bottom->addStretch(1);
+	bottom->addWidget(stop);
+	layout->addLayout(bottom);
+
+	QTimer *timer = new QTimer(dialog);
+	timer->setInterval(1000);
+	QObject::connect(timer, &QTimer::timeout, dialog, []() { onTestTick(); });
+	QObject::connect(stop, &QPushButton::clicked, dialog, []() { finishTest(true, true); });
+	/* Closing the window stops the test too. */
+	QObject::connect(dialog, &QDialog::finished, dialog, [](int) { finishTest(true, true); });
+
+	test.dialog = dialog;
+	test.bar = bar;
+	test.timeLeft = timeLeft;
+	test.sceneStatus = sceneStatus;
+	test.timer = timer;
+
+	updateProgress();
+	dialog->show();
+	timer->start();
+}
+
+/* Switches through every scene in the order of the Scenes list and measures
+ * each one. Nothing is streamed or recorded. */
+static void startOfflineTest(int seconds)
+{
+	if (test.running)
+		return;
+	if (seconds != 15 && seconds != 30 && seconds != 60 && seconds != 120)
+		seconds = 30;
+	testSeconds = seconds;
+
+	/* Switching scenes would change a running stream or recording. */
+	if (obs_frontend_streaming_active() || obs_frontend_recording_active()) {
+		runSettingsScan(nullptr);
+		return;
+	}
+
+	test = TestState();
+	struct obs_frontend_source_list scenes = {};
+	obs_frontend_get_scenes(&scenes);
+	for (size_t i = 0; i < scenes.sources.num; i++) {
+		obs_source_t *scene = obs_source_get_ref(scenes.sources.array[i]);
+		if (scene)
+			test.scenes.push_back(scene);
+	}
+	obs_frontend_source_list_free(&scenes);
+	if (test.scenes.empty())
+		return;
+
+	obs_video_info ovi = {};
+	if (obs_get_video_info(&ovi) && ovi.fps_den)
+		test.result.targetFps = (double)ovi.fps_num / (double)ovi.fps_den;
+	test.result.when = stampText();
+	test.result.secondsPerScene = seconds;
+	test.result.scenesPlanned = test.scenes.size();
+
+	test.original = obs_frontend_get_current_scene();
+	test.cpu = os_cpu_usage_info_start();
+	source_profiler_enable(true);
+	source_profiler_gpu_enable(true);
+	test.running = true;
+
+	obs_log(LOG_INFO, "offline test started: %zu scenes, %d seconds each", test.scenes.size(), seconds);
+	beginScene();
+	showProgressWindow();
+}
+
 /* Messages from the report page: "tuneup|hide|<ids>|<n>" or
  * "tuneup|show|<ids>|<n>", where ids are source ids separated by commas. */
 static void onPageMessage(const QString &title)
@@ -1180,6 +1933,13 @@ static void onPageMessage(const QString &title)
 	const QStringList ids = parts[2].split(',', Qt::SkipEmptyParts);
 	if (ids.isEmpty())
 		return;
+
+	if (command == "offline") {
+		const int seconds = ids[0].toInt();
+		/* Started after this message has finished being handled. */
+		QTimer::singleShot(0, qApp, [seconds]() { startOfflineTest(seconds); });
+		return;
+	}
 
 	if (command == "hidecard") {
 		hiddenCards.insert(ids[0].toStdString());
@@ -1317,6 +2077,10 @@ static void runSettingsScan(void *)
  * built-in browser is shut down cleanly before OBS exits. */
 static void onFrontendEvent(enum obs_frontend_event event, void *)
 {
+	/* A test holds on to the scenes, so it has to let go before OBS
+	 * closes or loads another scene collection. */
+	if (event == OBS_FRONTEND_EVENT_EXIT || event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP)
+		finishTest(true, false);
 	if (event == OBS_FRONTEND_EVENT_EXIT && tuneUpWindow)
 		tuneUpWindow->close();
 }
