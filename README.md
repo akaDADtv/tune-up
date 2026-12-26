@@ -1,59 +1,33 @@
-# OBS Plugin Template
+# Tune-Up
 
-## Introduction
+Tune-Up is a plug-in for OBS Studio by akaDAD. It looks through every scene and source in your setup and points out what is worth a second look, with a plain suggestion for each.
 
-The plugin template is meant to be used as a starting point for OBS Studio plugin development. It includes:
+It opens from the **Tools** menu, shows a report in its own window, and does nothing while it is closed.
 
-* Boilerplate plugin source code
-* A CMake project file
-* GitHub Actions workflows and repository actions
+## Status
 
-## Supported Build Environments
+In development. There is no download yet.
 
-| Platform  | Tool   |
-|-----------|--------|
-| Windows   | Visual Studio 17 2022 |
-| macOS     | XCode 16.0 |
-| Windows, macOS  | CMake 3.30.5 |
-| Ubuntu 24.04 | CMake 3.28.3 |
-| Ubuntu 24.04 | `ninja-build` |
-| Ubuntu 24.04 | `pkg-config`
-| Ubuntu 24.04 | `build-essential` |
+Today it can:
 
-## Quick Start
+- scan every scene and source and group what it finds by type, ranked by likely impact
+- hide sources you have a good reason to leave as they are
 
-An absolute bare-bones [Quick Start Guide](https://github.com/obsproject/obs-plugintemplate/wiki/Quick-Start-Guide) is available in the wiki.
+Planned: a test run that measures what your scenes and sources really use, shows where your setup is hitting its limit, and tracks results from one test to the next.
 
-## Documentation
+## Requirements
 
-All documentation can be found in the [Plugin Template Wiki](https://github.com/obsproject/obs-plugintemplate/wiki).
+- OBS Studio 31.1.1 or newer
+- Windows 10 or 11, 64-bit
 
-Suggested reading to get up and running:
+macOS and Linux are not supported yet.
 
-* [Getting started](https://github.com/obsproject/obs-plugintemplate/wiki/Getting-Started)
-* [Build system requirements](https://github.com/obsproject/obs-plugintemplate/wiki/Build-System-Requirements)
-* [Build system options](https://github.com/obsproject/obs-plugintemplate/wiki/CMake-Build-System-Options)
+## Help
 
-## GitHub Actions & CI
+Need help? Join the akaDAD Discord: https://discord.gg/4TDVZrJ
 
-Default GitHub Actions workflows are available for the following repository actions:
+## License
 
-* `push`: Run for commits or tags pushed to `master` or `main` branches.
-* `pr-pull`: Run when a Pull Request has been pushed or synchronized.
-* `dispatch`: Run when triggered by the workflow dispatch in GitHub's user interface.
-* `build-project`: Builds the actual project and is triggered by other workflows.
-* `check-format`: Checks CMake and plugin source code formatting and is triggered by other workflows.
+Tune-Up is free software under the GNU General Public License v2. See [LICENSE](LICENSE).
 
-The workflows make use of GitHub repository actions (contained in `.github/actions`) and build scripts (contained in `.github/scripts`) which are not needed for local development, but might need to be adjusted if additional/different steps are required to build the plugin.
-
-### Retrieving build artifacts
-
-Successful builds on GitHub Actions will produce build artifacts that can be downloaded for testing. These artifacts are commonly simple archives and will not contain package installers or installation programs.
-
-### Building a Release
-
-To create a release, an appropriately named tag needs to be pushed to the `main`/`master` branch using semantic versioning (e.g., `12.3.4`, `23.4.5-beta2`). A draft release will be created on the associated repository with generated installer packages or installation programs attached as release artifacts.
-
-## Signing and Notarizing on macOS
-
-Basic concepts of codesigning and notarization on macOS are explained in the correspodning [Wiki article](https://github.com/obsproject/obs-plugintemplate/wiki/Codesigning-On-macOS) which has a specific section for the [GitHub Actions setup](https://github.com/obsproject/obs-plugintemplate/wiki/Codesigning-On-macOS#setting-up-code-signing-for-github-actions).
+It is built from the OBS plug-in template. Tune-Up is not made by, approved by, or part of the OBS Project.

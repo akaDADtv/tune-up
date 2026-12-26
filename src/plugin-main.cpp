@@ -22,9 +22,13 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <plugin-support.h>
 
 #include "browser-panel.hpp"
+#include "tuneup-bridge.hpp"
 
 #include <QDialog>
 #include <QPointer>
+#include <QString>
+#include <QStringList>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -33,6 +37,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <cstdint>
 #include <ctime>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -52,7 +57,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-static const char *DISPLAY_VERSION = "alpha 00.00.04";
+static const char *DISPLAY_VERSION = "beta 00.01.00";
 
 /* ------------------------------------------------------------------ */
 /* Data collected by the scan                                          */
@@ -76,6 +81,7 @@ enum class HiddenSetting { NotApplicable, On, Off };
 
 struct SourceInfo {
 	std::string name;
+	std::string uuid;
 	std::string id;
 	std::string typeLabel;
 	bool hasVideo = false;
@@ -257,6 +263,7 @@ static SourceInfo &addSource(ScanData &data, obs_source_t *source)
 
 	SourceInfo info;
 	info.name = safe(obs_source_get_name(source));
+	info.uuid = safe(obs_source_get_uuid(source));
 	info.id = safe(obs_source_get_unversioned_id(source));
 	info.typeLabel = typeLabelFor(info.id, source);
 	info.hasVideo = (obs_source_get_output_flags(source) & OBS_SOURCE_VIDEO) != 0;
@@ -357,6 +364,14 @@ static std::string joinNames(const std::vector<std::string> &names)
 /* ------------------------------------------------------------------ */
 /* Checks                                                              */
 
+/* Sources the streamer chose to hide from the report. Saved between runs. */
+static std::set<std::string> hiddenUuids;
+
+static bool isHidden(const SourceInfo &s)
+{
+	return !s.uuid.empty() && hiddenUuids.count(s.uuid) > 0;
+}
+
 struct GroupDef {
 	const char *key;
 	int rank;
@@ -418,6 +433,7 @@ static const GroupDef GROUP_DEFS[] = {
 
 struct GroupItem {
 	std::string name;
+	std::string uuids; /* comma separated; empty when the row is not a source */
 	std::string detail;
 };
 
@@ -482,8 +498,9 @@ static std::string targetLabel(const SourceInfo &s)
 static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &ovi, bool haveVideo)
 {
 	std::map<std::string, Group> found;
-	auto add = [&found](const char *key, const std::string &name, const std::string &detail) {
-		found[key].items.push_back({name, detail});
+	auto add = [&found](const char *key, const std::string &name, const std::string &detail,
+			    const std::string &uuids) {
+		found[key].items.push_back({name, uuids, detail});
 	};
 
 	const double canvasFps = haveVideo && ovi.fps_den ? (double)ovi.fps_num / (double)ovi.fps_den : 0.0;
@@ -495,14 +512,14 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 			 ovi.scale_type == OBS_SCALE_LANCZOS
 				 ? ". The downscale filter is Lanczos, the most expensive one; Bicubic is cheaper"
 				 : "");
-		add("video_scale", "OBS video settings", buf);
+		add("video_scale", "OBS video settings", buf, "");
 	}
 
 	/* Separate sources of the same type pointing at the same thing. */
 	std::map<std::string, std::vector<const SourceInfo *>> byTarget;
 	for (obs_source_t *key : data.order) {
 		const SourceInfo &s = data.sources.at(key);
-		if (!s.target.empty())
+		if (!s.target.empty() && !isHidden(s))
 			byTarget[s.id + "|" + s.target].push_back(&s);
 	}
 	for (const auto &entry : byTarget) {
@@ -511,21 +528,24 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 			continue;
 		const SourceInfo &first = *set.front();
 		std::vector<std::string> names;
-		for (const SourceInfo *s : set)
+		std::string uuids;
+		for (const SourceInfo *s : set) {
 			names.push_back(s->name);
+			uuids += (uuids.empty() ? "" : ",") + s->uuid;
+		}
 		if (first.id == "image_source") {
 			const double memory = (double)first.width * (double)first.height * 4.0;
 			if (memory >= IMAGE_MEMORY_FLOOR)
 				add("dup_images", joinNames(names),
-				    targetLabel(first) + ", about " + bytesText((int64_t)memory) + " each");
+				    targetLabel(first) + ", about " + bytesText((int64_t)memory) + " each", uuids);
 		} else {
-			add("dup_live", joinNames(names), targetLabel(first));
+			add("dup_live", joinNames(names), targetLabel(first), uuids);
 		}
 	}
 
 	for (obs_source_t *key : data.order) {
 		const SourceInfo &s = data.sources.at(key);
-		if (!s.hasVideo)
+		if (!s.hasVideo || isHidden(s))
 			continue;
 
 		const std::vector<std::string> scenes = scenesOf(s);
@@ -559,7 +579,7 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 		if (oversized) {
 			snprintf(buf, sizeof(buf), "%ux%u, shown at about %.0fx%.0f", s.width, s.height, largestW,
 				 largestH);
-			add("oversized", s.name, buf);
+			add("oversized", s.name, buf, s.uuid);
 		}
 
 		/* Still running or loaded while not on screen. */
@@ -568,28 +588,28 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 		if (runsWhenHidden) {
 			const std::string where = anyVisible ? "" : "hidden in every scene it is in";
 			if (s.id == "dshow_input") {
-				add("cameras", s.name, where);
+				add("cameras", s.name, where, s.uuid);
 			} else if (s.id == "ffmpeg_source") {
-				add("media", s.name, where);
+				add("media", s.name, where, s.uuid);
 			} else if (s.id == "browser_source") {
-				add(looksLikeAlert(s) ? "alerts" : "browser", s.name, where);
+				add(looksLikeAlert(s) ? "alerts" : "browser", s.name, where, s.uuid);
 			} else if (isImage && worthFlagging && !oversized) {
-				add("big_images", s.name, "about " + bytesText((int64_t)memory));
+				add("big_images", s.name, "about " + bytesText((int64_t)memory), s.uuid);
 			}
 		}
 
 		if (inNoScene && worthFlagging)
-			add("unused", s.name, s.typeLabel);
+			add("unused", s.name, s.typeLabel, s.uuid);
 
 		if (s.id == "slideshow" && s.fileCount > 0)
 			add("slideshow", s.name,
-			    std::to_string(s.fileCount) + " files, " + bytesText(s.fileBytes) + " on disk");
+			    std::to_string(s.fileCount) + " files, " + bytesText(s.fileBytes) + " on disk", s.uuid);
 
 		if (s.id == "monitor_capture")
-			add("display_capture", s.name, joinNames(scenes));
+			add("display_capture", s.name, joinNames(scenes), s.uuid);
 
 		if (anyLanczos)
-			add("lanczos", s.name, "");
+			add("lanczos", s.name, "", s.uuid);
 
 		if (s.id == "browser_source") {
 			std::string heavy;
@@ -604,7 +624,7 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 				heavy += buf;
 			}
 			if (!heavy.empty())
-				add("browser_heavy", s.name, heavy);
+				add("browser_heavy", s.name, heavy, s.uuid);
 		}
 
 		size_t enabledFilters = 0;
@@ -613,7 +633,7 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 				enabledFilters++;
 		}
 		if (enabledFilters >= 4)
-			add("filters", s.name, std::to_string(enabledFilters) + " filters");
+			add("filters", s.name, std::to_string(enabledFilters) + " filters", s.uuid);
 	}
 
 	std::vector<Group> groups;
@@ -657,6 +677,10 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 	     "th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #232831;vertical-align:top}"
 	     "th{color:#8c95a3;font-weight:600}"
 	     ".off{color:#FF9F0A}.on{color:#3DFF7A}.dim{color:#8c95a3}"
+	     ".hide,.unhide{display:none;float:right;background:none;border:1px solid #2a303a;color:#c9d0da;"
+	     "border-radius:7px;padding:1px 9px;font-size:12px;cursor:pointer;margin-left:10px}"
+	     ".hide:hover,.unhide:hover{border-color:#14D9C4;color:#14D9C4}"
+	     "body.inobs .hide,body.inobs .unhide{display:inline-block}"
 	     "</style></head><body>";
 
 	char when[64] = "";
@@ -690,13 +714,17 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 		if (mark != std::string::npos)
 			title.replace(mark, 3, std::to_string(g.items.size()));
 
-		h += "<div class=\"card " + sev + "\"><div class=\"row\"><div class=\"title\">" + html(title) +
+		h += "<div class=\"card group " + sev + "\" data-one=\"" + html(g.def->one) + "\" data-many=\"" +
+		     html(g.def->many) + "\"><div class=\"row\"><div class=\"title\">" + html(title) +
 		     "</div><div class=\"tag t-" + sev + "\">" + (sev == "info" ? "FYI" : html(sev)) + "</div></div>";
 		h += "<div class=\"advice\">" + html(g.def->advice) + "</div>";
 
 		std::string list = "<ul>";
 		for (const GroupItem &item : g.items) {
-			list += "<li>" + html(item.name);
+			list += "<li data-uuids=\"" + html(item.uuids) + "\" data-name=\"" + html(item.name) + "\">";
+			if (!item.uuids.empty())
+				list += "<button class=\"hide\">Hide</button>";
+			list += html(item.name);
 			if (!item.detail.empty())
 				list += " <span>&middot; " + html(item.detail) + "</span>";
 			list += "</li>";
@@ -704,23 +732,33 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 		list += "</ul>";
 
 		if (g.items.size() > 6)
-			h += "<details><summary>Show all " + std::to_string(g.items.size()) + "</summary>" + list +
-			     "</details>";
+			h += "<details><summary>Show all <b class=\"n\">" + std::to_string(g.items.size()) +
+			     "</b></summary>" + list + "</details>";
 		else
 			h += list;
 		h += "</div>";
 	}
 
-	h += "<h2>Everything scanned</h2><div class=\"card\"><details><summary>All " +
-	     std::to_string(data.order.size()) +
-	     " sources</summary><table><tr><th>Source</th><th>Type</th><th>Scenes</th>"
+	size_t hiddenCount = 0;
+	for (obs_source_t *key : data.order) {
+		if (isHidden(data.sources.at(key)))
+			hiddenCount++;
+	}
+
+	h += "<h2>Everything scanned</h2><div class=\"card\"><details><summary>All <b class=\"n\" id=\"allCount\">" +
+	     std::to_string(data.order.size() - hiddenCount) +
+	     "</b> sources</summary><table id=\"allTable\"><tr><th>Source</th><th>Type</th><th>Scenes</th>"
 	     "<th>Stops when hidden</th><th>Size</th><th>File size</th><th>Est. image memory</th>"
 	     "<th>Filters</th></tr>";
 	for (obs_source_t *key : data.order) {
 		const SourceInfo &s = data.sources.at(key);
+		if (isHidden(s))
+			continue;
 		const std::vector<std::string> scenes = scenesOf(s);
 
-		h += "<tr><td>" + html(s.name) + "</td><td>" + html(s.typeLabel) + "</td><td>";
+		h += "<tr data-uuids=\"" + html(s.uuid) + "\" data-name=\"" + html(s.name) + "\"><td>" +
+		     (s.uuid.empty() ? "" : "<button class=\"hide\">Hide</button>") + html(s.name) + "</td><td>" +
+		     html(s.typeLabel) + "</td><td>";
 		if (scenes.empty())
 			h += s.hasVideo ? "<span class=\"off\">0</span>" : "<span class=\"dim\">audio only</span>";
 		else
@@ -756,7 +794,55 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 		}
 		h += "</td></tr>";
 	}
-	h += "</table></details></div></body></html>";
+	h += "</table></details></div>";
+
+	/* Sources the streamer hid. Collapsed, at the bottom. */
+	h += "<h2>Hidden sources</h2><div class=\"card\"><details><summary>Hidden sources (<b class=\"n\" "
+	     "id=\"hiddenCount\">" +
+	     std::to_string(hiddenCount) +
+	     "</b>)</summary><div class=\"advice\">Hidden sources are left out of the report. Show puts one "
+	     "back.</div><ul id=\"hiddenList\">";
+	for (obs_source_t *key : data.order) {
+		const SourceInfo &s = data.sources.at(key);
+		if (!isHidden(s))
+			continue;
+		h += "<li data-uuids=\"" + html(s.uuid) + "\"><button class=\"unhide\">Show</button>" + html(s.name) +
+		     " <span>&middot; " + html(s.typeLabel) + "</span></li>";
+	}
+	h += "</ul></details></div>";
+
+	/* Hide and Show buttons. They only work inside the Tune-Up window in
+	 * OBS, where the plug-in reads the page title as a message. */
+	h += "<script>(function(){"
+	     "if(location.search.indexOf('inobs=1')<0)return;"
+	     "document.body.classList.add('inobs');"
+	     "var seq=0;function send(cmd,ids){seq++;document.title='tuneup|'+cmd+'|'+ids+'|'+seq;}"
+	     "function num(id,d){var e=document.getElementById(id);e.textContent=String(Math.max(0,"
+	     "parseInt(e.textContent,10)+d));}"
+	     "function refresh(card){var n=card.querySelectorAll('li').length;"
+	     "if(n===0){card.style.display='none';return;}"
+	     "var t=n===1?card.getAttribute('data-one'):card.getAttribute('data-many').replace('%zu',n);"
+	     "card.querySelector('.title').textContent=t;"
+	     "var b=card.querySelector('summary .n');if(b)b.textContent=n;}"
+	     "document.addEventListener('click',function(ev){var el=ev.target;"
+	     "if(el.classList.contains('unhide')){send('show',el.parentNode.getAttribute('data-uuids'));return;}"
+	     "if(!el.classList.contains('hide'))return;"
+	     "var holder=el.closest('[data-uuids]');var ids=holder.getAttribute('data-uuids').split(',');"
+	     "send('hide',ids.join(','));"
+	     "var rows=document.querySelectorAll('.group li[data-uuids], #allTable tr[data-uuids]');"
+	     "for(var i=0;i<rows.length;i++){var row=rows[i];var mine=row.getAttribute('data-uuids').split(',');"
+	     "var hit=false;for(var j=0;j<mine.length;j++){if(ids.indexOf(mine[j])>=0)hit=true;}"
+	     "if(!hit)continue;"
+	     "if(row.tagName==='TR'){var li=document.createElement('li');"
+	     "li.setAttribute('data-uuids',row.getAttribute('data-uuids'));"
+	     "var b=document.createElement('button');b.className='unhide';b.textContent='Show';li.appendChild(b);"
+	     "li.appendChild(document.createTextNode(row.getAttribute('data-name')));"
+	     "document.getElementById('hiddenList').appendChild(li);num('hiddenCount',1);num('allCount',-1);"
+	     "row.parentNode.removeChild(row);}"
+	     "else{var card=row.closest('.group');row.parentNode.removeChild(row);refresh(card);}"
+	     "}});})();</script>";
+
+	h += "</body></html>";
 	return h;
 }
 
@@ -826,6 +912,92 @@ static std::string fileUrl(const std::string &path)
 	return url;
 }
 
+/* ------------------------------------------------------------------ */
+/* Hidden sources                                                      */
+
+static void loadHidden()
+{
+	hiddenUuids.clear();
+	char *file = obs_module_config_path("hidden.json");
+	if (!file)
+		return;
+	obs_data_t *data = obs_data_create_from_json_file_safe(file, "bak");
+	bfree(file);
+	if (!data)
+		return;
+	obs_data_array_t *list = obs_data_get_array(data, "hidden");
+	const size_t count = list ? obs_data_array_count(list) : 0;
+	for (size_t i = 0; i < count; i++) {
+		obs_data_t *item = obs_data_array_item(list, i);
+		const char *uuid = obs_data_get_string(item, "uuid");
+		if (uuid && *uuid)
+			hiddenUuids.insert(uuid);
+		obs_data_release(item);
+	}
+	if (list)
+		obs_data_array_release(list);
+	obs_data_release(data);
+}
+
+static void saveHidden()
+{
+	char *dir = obs_module_config_path("");
+	char *file = obs_module_config_path("hidden.json");
+	if (!dir || !file) {
+		bfree(dir);
+		bfree(file);
+		return;
+	}
+	os_mkdirs(dir);
+
+	obs_data_t *data = obs_data_create();
+	obs_data_array_t *list = obs_data_array_create();
+	for (const std::string &uuid : hiddenUuids) {
+		obs_data_t *item = obs_data_create();
+		obs_data_set_string(item, "uuid", uuid.c_str());
+		obs_data_array_push_back(list, item);
+		obs_data_release(item);
+	}
+	obs_data_set_array(data, "hidden", list);
+	if (!obs_data_save_json_safe(data, file, "tmp", "bak"))
+		obs_log(LOG_ERROR, "could not save the hidden sources list to %s", file);
+	obs_data_array_release(list);
+	obs_data_release(data);
+	bfree(dir);
+	bfree(file);
+}
+
+static void runSettingsScan(void *);
+
+/* Messages from the report page: "tuneup|hide|<ids>|<n>" or
+ * "tuneup|show|<ids>|<n>", where ids are source ids separated by commas. */
+static void onPageMessage(const QString &title)
+{
+	const QStringList parts = title.split('|');
+	if (parts.size() < 3 || parts[0] != "tuneup")
+		return;
+
+	const QString command = parts[1];
+	const QStringList ids = parts[2].split(',', Qt::SkipEmptyParts);
+	if (ids.isEmpty())
+		return;
+
+	if (command == "hide") {
+		for (const QString &id : ids)
+			hiddenUuids.insert(id.toStdString());
+		saveHidden();
+		/* The page has already removed the rows itself. */
+	} else if (command == "show") {
+		for (const QString &id : ids)
+			hiddenUuids.erase(id.toStdString());
+		saveHidden();
+		/* Scan again so the source goes back into its groups. Done
+		 * after this message has finished being handled. */
+		if (tuneUpWindow)
+			QTimer::singleShot(0, tuneUpWindow, []() { runSettingsScan(nullptr); });
+	}
+}
+
 /* Shows the report in a Tune-Up window inside OBS, using OBS's built-in
  * browser. Returns false when the built-in browser isn't available, so the
  * caller can fall back to the web browser. The browser only exists while
@@ -843,7 +1015,7 @@ static bool showInWindow(const char *path)
 
 	/* The time on the end makes the browser load the new report instead
 	 * of a remembered copy. */
-	const std::string url = fileUrl(path) + "?t=" + std::to_string((long long)time(nullptr));
+	const std::string url = fileUrl(path) + "?inobs=1&t=" + std::to_string((long long)time(nullptr));
 
 	if (tuneUpWindow && tuneUpBrowser) {
 		tuneUpBrowser->setURL(url);
@@ -873,6 +1045,10 @@ static bool showInWindow(const char *path)
 	/* Close the browser as soon as the window closes so nothing keeps
 	 * running in the background. */
 	QObject::connect(window, &QDialog::finished, browser, [browser](int) { browser->closeBrowser(); });
+
+	/* Hide and Show clicks in the report arrive as page title changes. */
+	TuneUpBridge *bridge = new TuneUpBridge(onPageMessage, window);
+	QObject::connect(browser, SIGNAL(titleChanged(const QString &)), bridge, SLOT(onTitleChanged(const QString &)));
 
 	tuneUpWindow = window;
 	tuneUpBrowser = browser;
@@ -930,6 +1106,7 @@ static void onFrontendEvent(enum obs_frontend_event event, void *)
 
 bool obs_module_load(void)
 {
+	loadHidden();
 	obs_frontend_add_event_callback(onFrontendEvent, nullptr);
 	obs_frontend_add_tools_menu_item("Tune-Up", runSettingsScan, nullptr);
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s, %s)", PLUGIN_VERSION, DISPLAY_VERSION);
