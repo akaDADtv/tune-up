@@ -82,6 +82,7 @@ enum class HiddenSetting { NotApplicable, On, Off };
 struct SourceInfo {
 	std::string name;
 	std::string uuid;
+	bool inGroup = false; /* sits inside a group, whether or not the group is in a scene */
 	std::string id;
 	std::string typeLabel;
 	bool hasVideo = false;
@@ -315,11 +316,26 @@ static bool itemEnum(obs_scene_t *, obs_sceneitem_t *item, void *param)
 	return true;
 }
 
+static bool groupMemberEnum(obs_scene_t *, obs_sceneitem_t *item, void *param)
+{
+	auto *data = static_cast<ScanData *>(param);
+	obs_source_t *source = obs_sceneitem_get_source(item);
+	if (source && obs_source_get_type(source) == OBS_SOURCE_TYPE_INPUT)
+		addSource(*data, source).inGroup = true;
+	return true;
+}
+
 static bool sceneEnum(void *param, obs_source_t *sceneSource)
 {
 	auto *data = static_cast<ScanData *>(param);
-	if (obs_source_is_group(sceneSource))
+	if (obs_source_is_group(sceneSource)) {
+		/* Groups aren't scanned as scenes, but what is inside one is
+		 * remembered so it is never reported as unknown. */
+		obs_scene_t *group = obs_group_from_source(sceneSource);
+		if (group)
+			obs_scene_enum_items(group, groupMemberEnum, data);
 		return true;
+	}
 	obs_scene_t *scene = obs_scene_from_source(sceneSource);
 	if (!scene)
 		return true;
@@ -335,6 +351,8 @@ static bool sceneEnum(void *param, obs_source_t *sceneSource)
 static bool inputEnum(void *param, obs_source_t *source)
 {
 	auto *data = static_cast<ScanData *>(param);
+	if (obs_source_is_group(source) || obs_source_get_type(source) != OBS_SOURCE_TYPE_INPUT)
+		return true;
 	addSource(*data, source);
 	return true;
 }
@@ -423,8 +441,9 @@ static const GroupDef GROUP_DEFS[] = {
 	 "Each filter runs on every frame. Remove or disable any you don't need."},
 	{"slideshow", 12, "low", "1 image slide show", "%zu image slide shows",
 	 "Slide shows hold their images in memory. Trim the list or use smaller images."},
-	{"unused", 13, "low", "1 source isn't used in any scene", "%zu sources aren't used in any scene",
-	 "They are still loaded. Remove the ones you no longer need."},
+	{"unused", 13, "low", "1 source is unknown", "%zu sources are unknown",
+	 "Tune-Up couldn't find these in any scene. They may be used by a plug-in, another canvas or another "
+	 "source, so check before removing anything."},
 	{"alerts", 14, "info", "1 alert or widget page keeps running in the background",
 	 "%zu alert and widget pages keep running in the background",
 	 "This is usually right. Alerts, goals and counters need to keep running to catch events, so leave "
@@ -598,7 +617,7 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 			}
 		}
 
-		if (inNoScene && worthFlagging)
+		if (inNoScene && worthFlagging && !s.inGroup && s.id != "group")
 			add("unused", s.name, s.typeLabel, s.uuid);
 
 		if (s.id == "slideshow" && s.fileCount > 0)
@@ -650,6 +669,13 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 /* ------------------------------------------------------------------ */
 /* Report                                                              */
 
+/* True when changing the scene would change a running stream or recording. */
+static bool blocksSceneSwitch()
+{
+	const bool busy = obs_frontend_streaming_active() || obs_frontend_recording_active();
+	return busy && !obs_frontend_preview_program_mode_active();
+}
+
 static std::string buildReport(const ScanData &data, const std::vector<Group> &groups, const obs_video_info &ovi,
 			       bool haveVideo)
 {
@@ -681,7 +707,14 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 	     "border-radius:7px;padding:1px 9px;font-size:12px;cursor:pointer;margin-left:10px}"
 	     ".hide:hover,.unhide:hover{border-color:#14D9C4;color:#14D9C4}"
 	     "body.inobs .hide,body.inobs .unhide{display:inline-block}"
-	     "</style></head><body>";
+	     "body.inobs a.src{cursor:pointer;border-bottom:1px dotted #5b6472}"
+	     "body.inobs a.src:hover{color:#14D9C4;border-bottom-color:#14D9C4}"
+	     ".where{color:#8c95a3;font-size:12.5px;margin-top:2px}"
+	     "</style></head><body data-live=\"";
+	/* Switching scenes would change what viewers see, so the report says
+	 * so instead when a stream or recording is running without Studio Mode. */
+	h += blocksSceneSwitch() ? "1" : "0";
+	h += "\">";
 
 	char when[64] = "";
 	const time_t now = time(nullptr);
@@ -703,6 +736,19 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 		h += line;
 	}
 
+	/* Which scenes each source is in, for the "In:" line under a name. */
+	std::map<std::string, std::string> scenesByUuid;
+	for (obs_source_t *key : data.order) {
+		const SourceInfo &s = data.sources.at(key);
+		if (!s.uuid.empty())
+			scenesByUuid[s.uuid] = joinNames(scenesOf(s));
+	}
+	auto scenesFor = [&scenesByUuid](const std::string &uuids) {
+		const std::string first = uuids.substr(0, uuids.find(','));
+		auto hit = scenesByUuid.find(first);
+		return hit == scenesByUuid.end() ? std::string() : hit->second;
+	};
+
 	h += "<h2>Things to look at</h2>";
 	if (groups.empty())
 		h += "<div class=\"dim\">Nothing flagged by the settings scan.</div>";
@@ -721,10 +767,13 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 
 		std::string list = "<ul>";
 		for (const GroupItem &item : g.items) {
-			list += "<li data-uuids=\"" + html(item.uuids) + "\" data-name=\"" + html(item.name) + "\">";
+			list += "<li data-uuids=\"" + html(item.uuids) + "\" data-name=\"" + html(item.name) +
+				"\" data-scenes=\"" + html(scenesFor(item.uuids)) + "\">";
 			if (!item.uuids.empty())
-				list += "<button class=\"hide\">Hide</button>";
-			list += html(item.name);
+				list += "<button class=\"hide\">Hide</button><a class=\"src\">" + html(item.name) +
+					"</a>";
+			else
+				list += html(item.name);
 			if (!item.detail.empty())
 				list += " <span>&middot; " + html(item.detail) + "</span>";
 			list += "</li>";
@@ -756,9 +805,13 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 			continue;
 		const std::vector<std::string> scenes = scenesOf(s);
 
-		h += "<tr data-uuids=\"" + html(s.uuid) + "\" data-name=\"" + html(s.name) + "\"><td>" +
-		     (s.uuid.empty() ? "" : "<button class=\"hide\">Hide</button>") + html(s.name) + "</td><td>" +
-		     html(s.typeLabel) + "</td><td>";
+		h += "<tr data-uuids=\"" + html(s.uuid) + "\" data-name=\"" + html(s.name) + "\" data-scenes=\"" +
+		     html(joinNames(scenes)) + "\"><td>";
+		if (s.uuid.empty())
+			h += html(s.name);
+		else
+			h += "<button class=\"hide\">Hide</button><a class=\"src\">" + html(s.name) + "</a>";
+		h += "</td><td>" + html(s.typeLabel) + "</td><td>";
 		if (scenes.empty())
 			h += s.hasVideo ? "<span class=\"off\">0</span>" : "<span class=\"dim\">audio only</span>";
 		else
@@ -826,6 +879,15 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 	     "var b=card.querySelector('summary .n');if(b)b.textContent=n;}"
 	     "document.addEventListener('click',function(ev){var el=ev.target;"
 	     "if(el.classList.contains('unhide')){send('show',el.parentNode.getAttribute('data-uuids'));return;}"
+	     "if(el.classList.contains('src')){var h0=el.closest('[data-uuids]');"
+	     "send('goto',h0.getAttribute('data-uuids').split(',')[0]);"
+	     "var cell=el.parentNode;var w=cell.querySelector('.where');"
+	     "if(w){cell.removeChild(w);return;}"
+	     "w=document.createElement('div');w.className='where';var sc=h0.getAttribute('data-scenes');"
+	     "w.textContent=(sc?'In: '+sc:'Not found in any scene')+"
+	     "(document.body.getAttribute('data-live')==='1'?'. You are live or recording, so Tune-Up did not "
+	     "switch scenes':'');"
+	     "cell.appendChild(w);return;}"
 	     "if(!el.classList.contains('hide'))return;"
 	     "var holder=el.closest('[data-uuids]');var ids=holder.getAttribute('data-uuids').split(',');"
 	     "send('hide',ids.join(','));"
@@ -969,6 +1031,71 @@ static void saveHidden()
 
 static void runSettingsScan(void *);
 
+/* ------------------------------------------------------------------ */
+/* Go to a source in OBS                                               */
+
+struct FindItemCtx {
+	std::string uuid;
+	obs_sceneitem_t *found = nullptr;
+};
+
+static bool findItemEnum(obs_scene_t *, obs_sceneitem_t *item, void *param)
+{
+	auto *ctx = static_cast<FindItemCtx *>(param);
+	if (obs_sceneitem_is_group(item)) {
+		obs_sceneitem_group_enum_items(item, findItemEnum, param);
+		return ctx->found == nullptr;
+	}
+	obs_source_t *source = obs_sceneitem_get_source(item);
+	if (source && ctx->uuid == safe(obs_source_get_uuid(source))) {
+		ctx->found = item;
+		return false;
+	}
+	return true;
+}
+
+static bool deselectEnum(obs_scene_t *, obs_sceneitem_t *item, void *)
+{
+	if (obs_sceneitem_is_group(item))
+		obs_sceneitem_group_enum_items(item, deselectEnum, nullptr);
+	obs_sceneitem_select(item, false);
+	return true;
+}
+
+/* Switches OBS to the first scene (in the order of the Scenes list) that
+ * holds the source and selects it there. Does nothing while a stream or
+ * recording is running without Studio Mode, since that would change what
+ * viewers see. In Studio Mode only the preview changes. */
+static void goToSource(const std::string &uuid)
+{
+	if (uuid.empty() || blocksSceneSwitch())
+		return;
+
+	struct obs_frontend_source_list scenes = {};
+	obs_frontend_get_scenes(&scenes);
+	for (size_t i = 0; i < scenes.sources.num; i++) {
+		obs_source_t *sceneSource = scenes.sources.array[i];
+		obs_scene_t *scene = obs_scene_from_source(sceneSource);
+		if (!scene)
+			continue;
+
+		FindItemCtx ctx;
+		ctx.uuid = uuid;
+		obs_scene_enum_items(scene, findItemEnum, &ctx);
+		if (!ctx.found)
+			continue;
+
+		if (obs_frontend_preview_program_mode_active())
+			obs_frontend_set_current_preview_scene(sceneSource);
+		else
+			obs_frontend_set_current_scene(sceneSource);
+		obs_scene_enum_items(scene, deselectEnum, nullptr);
+		obs_sceneitem_select(ctx.found, true);
+		break;
+	}
+	obs_frontend_source_list_free(&scenes);
+}
+
 /* Messages from the report page: "tuneup|hide|<ids>|<n>" or
  * "tuneup|show|<ids>|<n>", where ids are source ids separated by commas. */
 static void onPageMessage(const QString &title)
@@ -981,6 +1108,11 @@ static void onPageMessage(const QString &title)
 	const QStringList ids = parts[2].split(',', Qt::SkipEmptyParts);
 	if (ids.isEmpty())
 		return;
+
+	if (command == "goto") {
+		goToSource(ids[0].toStdString());
+		return;
+	}
 
 	if (command == "hide") {
 		for (const QString &id : ids)
