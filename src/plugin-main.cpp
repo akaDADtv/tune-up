@@ -19,7 +19,16 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 #include <util/platform.h>
+
+/* Per-source draw times come from OBS's source profiler, which older OBS
+ * versions don't have. Without it the test runs but skips those. */
+#if defined(__has_include) && __has_include(<util/source-profiler.h>)
 #include <util/source-profiler.h>
+#define TUNEUP_SOURCE_PROFILER 1
+#endif
+#if defined(_WIN32) && !defined(TUNEUP_SOURCE_PROFILER)
+#error "The Windows build needs util/source-profiler.h"
+#endif
 #include <plugin-support.h>
 
 #include "browser-panel.hpp"
@@ -1603,6 +1612,7 @@ struct TestState {
 
 static TestState test;
 
+#ifdef TUNEUP_SOURCE_PROFILER
 static void activeSourceEnum(obs_source_t *, obs_source_t *child, void *param)
 {
 	auto *list = static_cast<std::vector<obs_source_t *> *>(param);
@@ -1610,6 +1620,7 @@ static void activeSourceEnum(obs_source_t *, obs_source_t *child, void *param)
 	    std::find(list->begin(), list->end(), child) == list->end())
 		list->push_back(child);
 }
+#endif
 
 /* One second's worth of numbers for the scene being measured. */
 static void takeSample(double obsCpu)
@@ -1634,6 +1645,7 @@ static void takeSample(double obsCpu)
 	r.fps += obs_get_active_fps();
 	r.frameMs += (double)obs_get_average_frame_time_ns() / 1000000.0;
 
+#ifdef TUNEUP_SOURCE_PROFILER
 	std::vector<obs_source_t *> active;
 	obs_source_enum_active_tree(test.scenes[test.index], activeSourceEnum, &active);
 	for (obs_source_t *source : active) {
@@ -1652,6 +1664,7 @@ static void takeSample(double obsCpu)
 		c.cpuMs += (double)(cost.tick_avg + cost.render_sum) / 1000000.0;
 		c.gpuMs += (double)cost.render_gpu_sum / 1000000.0;
 	}
+#endif
 }
 
 /* Turns the running totals into averages and stores the scene. */
@@ -1721,8 +1734,10 @@ static void finishTest(bool stopped, bool showResults)
 	if (test.timer)
 		test.timer->stop();
 
+#ifdef TUNEUP_SOURCE_PROFILER
 	source_profiler_gpu_enable(false);
 	source_profiler_enable(false);
+#endif
 	if (test.cpu) {
 		os_cpu_usage_info_destroy(test.cpu);
 		test.cpu = nullptr;
@@ -1912,8 +1927,10 @@ static void startOfflineTest(int seconds)
 
 	test.original = obs_frontend_get_current_scene();
 	test.cpu = os_cpu_usage_info_start();
+#ifdef TUNEUP_SOURCE_PROFILER
 	source_profiler_enable(true);
 	source_profiler_gpu_enable(true);
+#endif
 	test.running = true;
 
 	obs_log(LOG_INFO, "offline test started: %zu scenes, %d seconds each", test.scenes.size(), seconds);
