@@ -77,7 +77,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-static const char *DISPLAY_VERSION = "beta 00.02.00";
+static const char *DISPLAY_VERSION = "beta 00.03.00";
 
 /* ------------------------------------------------------------------ */
 /* Data collected by the scan                                          */
@@ -703,6 +703,7 @@ struct SourceCost {
 
 struct SceneResult {
 	std::string name;
+	std::string uuid;
 	int samples = 0;
 	double obsCpu = 0.0; /* OBS's share of the whole CPU, percent */
 	double pcCpu = 0.0;  /* everything on the PC, percent */
@@ -717,12 +718,20 @@ struct SceneResult {
 	bool haveBrowser = false; /* browser helper programs could be read */
 	uint32_t frames = 0;
 	uint32_t missed = 0;
+	/* Live tests only: the encoder and the stream. */
+	uint32_t encoderFrames = 0;
+	uint32_t skipped = 0;
+	int streamFrames = 0;
+	int dropped = 0;
+	double mbps = 0.0;
 	std::map<std::string, SourceCost> sources; /* by source id */
 };
 
 struct TestResult {
 	bool valid = false;
 	bool stopped = false;
+	bool live = false;
+	size_t skippedEmpty = 0;
 	std::string when;
 	int secondsPerScene = 0;
 	size_t scenesPlanned = 0;
@@ -730,11 +739,15 @@ struct TestResult {
 	std::vector<SceneResult> scenes;
 };
 
-/* The most recent test. Kept until OBS closes. */
-static TestResult lastTest;
+/* Every saved test run, oldest first. Saved in runs.json. */
+static obs_data_array_t *savedRuns = nullptr;
+static const size_t MAX_SAVED_RUNS = 20;
 
-/* Seconds measured in each scene. Chosen on the report page. */
+/* Seconds measured in each scene, and the speed test results the streamer
+ * typed in. Saved in settings.json. */
 static int testSeconds = 30;
+static double speedDown = 0.0;
+static double speedUp = 0.0;
 
 /* Seconds to wait after switching to a scene before measuring it, so the
  * transition and sources that are just starting don't count. */
@@ -763,188 +776,6 @@ static std::string stampText()
 	return buf;
 }
 
-/* Draw cost of the hidden sources in one scene, in ms per frame. */
-static double hiddenCost(const SceneResult &scene, size_t *count)
-{
-	double total = 0.0;
-	for (const auto &entry : scene.sources) {
-		if (hiddenUuids.count(entry.first) == 0)
-			continue;
-		total += entry.second.cpuMs + entry.second.gpuMs;
-		if (count)
-			(*count)++;
-	}
-	return total;
-}
-
-/* The scene where hidden sources cost the most. Returns false when no
- * hidden source was on screen during the test. */
-static bool worstHiddenCost(double &ms, std::string &sceneName)
-{
-	ms = 0.0;
-	bool any = false;
-	for (const SceneResult &scene : lastTest.scenes) {
-		size_t count = 0;
-		const double cost = hiddenCost(scene, &count);
-		if (count == 0)
-			continue;
-		if (!any || cost > ms) {
-			ms = cost;
-			sceneName = scene.name;
-		}
-		any = true;
-	}
-	return any;
-}
-
-static const char *levelClass(double value, double medium, double high)
-{
-	if (value >= high)
-		return "t-high";
-	if (value >= medium)
-		return "t-medium";
-	return "";
-}
-
-static std::string statTile(const std::string &value, const std::string &label, const char *cls)
-{
-	return "<div class=\"stat\"><div class=\"v " + std::string(cls) + "\">" + value + "</div><div class=\"l\">" +
-	       html(label) + "</div></div>";
-}
-
-/* The "Last test" part of the report. */
-static std::string buildTestResults()
-{
-	const TestResult &t = lastTest;
-	if (!t.valid || t.scenes.empty())
-		return "";
-
-	const double count = (double)t.scenes.size();
-	double obsCpu = 0.0, pcCpu = 0.0, pcPeak = 0.0, browserCpu = 0.0, ram = 0.0, obsMemory = 0.0;
-	double browserMemory = 0.0, fps = 0.0, frameMs = 0.0, frameWorst = 0.0;
-	uint64_t frames = 0, missed = 0;
-	bool havePc = true, haveBrowser = true;
-	for (const SceneResult &s : t.scenes) {
-		obsCpu += s.obsCpu;
-		pcCpu += s.pcCpu;
-		pcPeak = std::max(pcPeak, s.pcCpuPeak);
-		browserCpu += s.browserCpu;
-		ram += s.ramUsed;
-		obsMemory = std::max(obsMemory, s.obsMemory);
-		browserMemory = std::max(browserMemory, s.browserMemory);
-		fps += s.fps;
-		frameMs += s.frameMs;
-		frameWorst = std::max(frameWorst, s.frameMs);
-		frames += s.frames;
-		missed += s.missed;
-		havePc = havePc && s.havePc;
-		haveBrowser = haveBrowser && s.haveBrowser;
-	}
-	obsCpu /= count;
-	pcCpu /= count;
-	browserCpu /= count;
-	ram /= count;
-	fps /= count;
-	frameMs /= count;
-	const double missedPct = frames ? 100.0 * (double)missed / (double)frames : 0.0;
-	const double budgetMs = t.targetFps > 0.0 ? 1000.0 / t.targetFps : 0.0;
-
-	std::string h =
-		"<h2>Last test</h2><div class=\"card\"><div class=\"title\">Offline test</div><div class=\"advice\">" +
-		html(t.when) + " &middot; " + std::to_string(t.scenes.size()) +
-		(t.scenes.size() == 1 ? " scene" : " scenes") + " measured for " + std::to_string(t.secondsPerScene) +
-		" seconds each";
-	if (t.stopped)
-		h += " &middot; stopped early, " + std::to_string(t.scenesPlanned - t.scenes.size()) + " of " +
-		     std::to_string(t.scenesPlanned) + " scenes not measured";
-	h += "</div><div class=\"stats\">";
-
-	if (havePc)
-		h += statTile(num(pcCpu, 0) + "%", "PC CPU, peak " + num(pcPeak, 0) + "%", levelClass(pcPeak, 80, 92));
-	h += statTile(num(obsCpu, 1) + "%", "OBS CPU", "");
-	if (haveBrowser)
-		h += statTile(num(browserCpu, 1) + "%", "Browser sources and docks CPU", "");
-	h += statTile(num(ram, 0) + "%", "PC memory in use", levelClass(ram, 85, 93));
-	h += statTile(html(bytesText((int64_t)obsMemory)), "OBS memory", "");
-	if (haveBrowser)
-		h += statTile(html(bytesText((int64_t)browserMemory)), "Browser sources and docks memory", "");
-	h += statTile(num(fps, 1), "FPS", t.targetFps > 0.0 && fps < t.targetFps - 1.0 ? "t-medium" : "");
-	std::string frameLabel = "ms to draw a frame";
-	if (budgetMs > 0.0)
-		frameLabel += ", of " + num(budgetMs, 1) + " available";
-	h += statTile(num(frameMs, 1), frameLabel, budgetMs > 0.0 ? levelClass(frameWorst / budgetMs, 0.5, 0.8) : "");
-	h += statTile(num(missedPct, 1) + "%", "Frames missed (rendering lag)", levelClass(missedPct, 1.0, 5.0));
-	h += "</div>";
-
-	double hiddenMs = 0.0;
-	std::string hiddenScene;
-	if (worstHiddenCost(hiddenMs, hiddenScene))
-		h += "<div class=\"advice\">Hidden sources: up to " + num(hiddenMs, 2) + " ms per frame, in " +
-		     html(hiddenScene) + ".</div>";
-
-	h += "<div class=\"advice\">Not measured in an offline test: the encoder and the network. GPU usage is not "
-	     "measured yet. Browser sources do most of their work in separate helper programs, so their draw cost "
-	     "below is only part of what they use.</div>";
-
-	/* Heaviest scenes first. */
-	std::vector<const SceneResult *> order;
-	for (const SceneResult &s : t.scenes)
-		order.push_back(&s);
-	std::stable_sort(order.begin(), order.end(),
-			 [](const SceneResult *a, const SceneResult *b) { return a->frameMs > b->frameMs; });
-
-	h += "<table id=\"sceneTable\"><tr><th>Scene</th><th>Draw time</th><th>Frames missed</th><th>OBS CPU</th>";
-	if (havePc)
-		h += "<th>PC CPU</th>";
-	h += "<th>Heaviest sources to draw (ms per frame)</th></tr>";
-
-	size_t row = 0;
-	for (const SceneResult *s : order) {
-		const double scenePct = s->frames ? 100.0 * (double)s->missed / (double)s->frames : 0.0;
-		h += row >= 8 ? "<tr class=\"more\">" : "<tr>";
-		h += "<td>" + html(s->name) + "</td><td class=\"" +
-		     std::string(budgetMs > 0.0 ? levelClass(s->frameMs / budgetMs, 0.5, 0.8) : "") + "\">" +
-		     num(s->frameMs, 1) + " ms</td><td class=\"" + levelClass(scenePct, 1.0, 5.0) + "\">" +
-		     num(scenePct, 1) + "%</td><td>" + num(s->obsCpu, 1) + "%</td>";
-		if (havePc)
-			h += "<td class=\"" + std::string(levelClass(s->pcCpuPeak, 80, 92)) + "\">" + num(s->pcCpu, 0) +
-			     "%</td>";
-
-		std::vector<std::pair<std::string, const SourceCost *>> costs;
-		for (const auto &entry : s->sources) {
-			if (hiddenUuids.count(entry.first) == 0)
-				costs.push_back({entry.first, &entry.second});
-		}
-		std::stable_sort(costs.begin(), costs.end(), [](const auto &a, const auto &b) {
-			return a.second->cpuMs + a.second->gpuMs > b.second->cpuMs + b.second->gpuMs;
-		});
-
-		h += "<td>";
-		size_t shown = 0;
-		for (const auto &entry : costs) {
-			const double ms = entry.second->cpuMs + entry.second->gpuMs;
-			if (shown >= 3 || ms < 0.05)
-				break;
-			if (shown)
-				h += "<br>";
-			h += "<span data-uuids=\"" + html(entry.first) + "\" data-scenes=\"" + html(s->name) +
-			     "\"><a class=\"src\">" + html(entry.second->name) + "</a> <span class=\"dim\">" +
-			     num(ms, 2) + "</span></span>";
-			shown++;
-		}
-		if (shown == 0)
-			h += "<span class=\"dim\">nothing over 0.05</span>";
-		h += "</td></tr>";
-		row++;
-	}
-	h += "</table>";
-	if (order.size() > 8)
-		h += "<button id=\"moreScenes\" class=\"plain\">Show all " + std::to_string(order.size()) +
-		     " scenes</button>";
-	h += "</div>";
-	return h;
-}
-
 /* ------------------------------------------------------------------ */
 /* Report                                                              */
 
@@ -955,9 +786,30 @@ static bool blocksSceneSwitch()
 	return busy && !obs_frontend_preview_program_mode_active();
 }
 
-static std::string buildReport(const ScanData &data, const std::vector<Group> &groups, const obs_video_info &ovi,
-			       bool haveVideo)
+/* Reads one of the files that ship in the plug-in's data folder. */
+static std::string readModuleFile(const char *name)
 {
+	std::string out;
+	char *path = obs_module_file(name);
+	if (!path)
+		return out;
+	char *text = os_quick_read_utf8_file(path);
+	if (text) {
+		out = text;
+		bfree(text);
+	}
+	bfree(path);
+	return out;
+}
+
+static std::string buildReport(const ScanData &data, const std::vector<Group> &groups, const obs_video_info &ovi,
+			       bool haveVideo, const std::string &pageJson)
+{
+	const std::string pageCss = readModuleFile("report.css");
+	const std::string pageScript = readModuleFile("report.js");
+	if (pageCss.empty() || pageScript.empty())
+		obs_log(LOG_WARNING, "report.css or report.js is missing from the plug-in's data folder");
+
 	std::string h;
 	h += "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Tune-Up report</title><style>"
 	     "body{font-family:Inter,Segoe UI,Arial,sans-serif;background:#0e1014;color:#e9edf2;margin:24px auto;"
@@ -994,32 +846,15 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 	     "body.inobs .hide,body.inobs .unhide{display:inline-block}"
 	     "body.inobs a.src{cursor:pointer;border-bottom:1px dotted #5b6472}"
 	     "body.inobs a.src:hover{color:#14D9C4;border-bottom-color:#14D9C4}"
-	     ".where{color:#8c95a3;font-size:12.5px;margin-top:2px}"
-	     ".stats{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 4px}"
-	     ".stat{background:#11141a;border-radius:9px;padding:8px 12px;min-width:112px;flex:1}"
-	     ".stat .v{font-size:19px;font-weight:700;color:#2E9BFF}.stat .l{color:#8c95a3;font-size:12px}"
-	     ".stat .v.t-high,td.t-high{color:#FF453A}.stat .v.t-medium,td.t-medium{color:#FF9F0A}"
-	     "tr.more{display:none}table.all tr.more{display:table-row}"
-	     ".plain,.go{background:none;border:1px solid #2a303a;color:#c9d0da;border-radius:7px;"
-	     "padding:4px 12px;font-size:13px;cursor:pointer;margin-top:8px}"
-	     ".plain:hover{border-color:#14D9C4;color:#14D9C4}"
-	     ".go{background:#14D9C4;border-color:#14D9C4;color:#06211e;font-weight:700;margin-top:0;"
-	     "padding:7px 16px}.go:disabled{opacity:.4;cursor:default}"
-	     "#testCard{display:none}body.inobs #testCard{display:block}"
-	     "select{background:#11141a;color:#e9edf2;border:1px solid #2a303a;border-radius:7px;padding:5px 8px;"
-	     "font-size:13px}label.per{color:#8c95a3;font-size:13px;white-space:nowrap}"
-	     "</style></head><body data-live=\"";
+	     ".where{color:#8c95a3;font-size:12.5px;margin-top:2px}";
+	h += pageCss;
+	h += "</style></head><body data-live=\"";
 	/* Switching scenes would change what viewers see, so the report says
 	 * so instead when a stream or recording is running without Studio Mode. */
 	h += blocksSceneSwitch() ? "1" : "0";
-	/* An offline test switches scenes, so it can't run during a stream or
-	 * recording. */
-	h += "\" data-busy=\"";
-	h += obs_frontend_streaming_active() || obs_frontend_recording_active() ? "1" : "0";
-	h += "\" data-scenecount=\"" + std::to_string(data.sceneCount) + "\" data-settle=\"" +
-	     std::to_string(SETTLE_SECONDS) + "\">";
+	h += "\">";
 
-	h += "<h1>Tune-Up report</h1><div class=\"meta\">Settings scan &middot; " + std::string(DISPLAY_VERSION) +
+	h += "<div class=\"head\"><div><h1>Tune-Up report</h1><div class=\"meta\">" + std::string(DISPLAY_VERSION) +
 	     " &middot; " + html(stampText()) + "</div>";
 
 	char line[256];
@@ -1032,6 +867,10 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 			 data.order.size());
 		h += line;
 	}
+	h += "</div><button id=\"gear\" title=\"Settings\">&#9881;</button></div><div id=\"tu-settings\"></div>";
+
+	/* Two columns. The parts with a tu- id are filled in by report.js. */
+	h += "<div class=\"cols\"><div id=\"left\"><div id=\"tu-test\"></div><div id=\"tu-verdict\"></div>";
 
 	/* Which scenes each source is in, for the "In:" line under a name. */
 	std::map<std::string, std::string> scenesByUuid;
@@ -1046,28 +885,7 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 		return hit == scenesByUuid.end() ? std::string() : hit->second;
 	};
 
-	/* The test. Only shown inside OBS, where the button can do something. */
-	h += "<div id=\"testCard\"><h2>Test</h2><div class=\"card\"><div class=\"row\"><div><div class=\"title\">"
-	     "Offline Test</div><div class=\"advice\">Switches through all " +
-	     std::to_string(data.sceneCount) +
-	     " scenes and measures each one, about <b id=\"est\"></b> in total. Anything set to react to a scene "
-	     "change will run while it does.</div></div><div class=\"right\"><label class=\"per\">Time per scene "
-	     "<select id=\"per\">";
-	static const int CHOICES[] = {15, 30, 60, 120};
-	static const char *CHOICE_LABELS[] = {"15 seconds", "30 seconds", "1 minute", "2 minutes"};
-	for (size_t i = 0; i < 4; i++) {
-		h += "<option value=\"" + std::to_string(CHOICES[i]) + "\"";
-		if (CHOICES[i] == testSeconds)
-			h += " selected";
-		h += ">" + std::string(CHOICE_LABELS[i]) + "</option>";
-	}
-	h += "</select></label><button id=\"offline\" class=\"go\">Offline Test</button></div></div>"
-	     "<div id=\"busyNote\" class=\"where\" style=\"display:none\">Stop your stream or recording to run an "
-	     "Offline Test.</div></div></div>";
-
-	h += buildTestResults();
-
-	h += "<h2>Things to look at</h2>";
+	h += "<h2>Things to look at</h2><div id=\"tu-suggest\"></div>";
 	if (groups.empty())
 		h += "<div class=\"dim\">Nothing flagged by the settings scan.</div>";
 
@@ -1121,6 +939,9 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 		if (isHidden(data.sources.at(key)))
 			hiddenCount++;
 	}
+
+	h += "</div><div id=\"right\"><div id=\"tu-changes\"></div><div id=\"tu-charts\"></div></div></div>"
+	     "<div id=\"tu-last\"></div>";
 
 	h += "<h2>Everything scanned</h2><div class=\"card\"><details><summary>All <b class=\"n\" id=\"allCount\">" +
 	     std::to_string(data.order.size() - hiddenCount) +
@@ -1195,16 +1016,10 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 		}
 	}
 
-	std::string hiddenImpact;
-	double hiddenMs = 0.0;
-	std::string hiddenScene;
-	if (lastTest.valid && worstHiddenCost(hiddenMs, hiddenScene))
-		hiddenImpact = " <span class=\"dim\">&middot; hidden sources cost up to " + num(hiddenMs, 2) +
-			       " ms per frame in the last test</span>";
-
 	h += "<h2>Hidden</h2><div class=\"card\"><details><summary>Hidden cards and sources (<b class=\"n\" "
 	     "id=\"hiddenCount\">" +
-	     std::to_string(hiddenCount + hiddenCardTitles.size()) + "</b>)" + hiddenImpact +
+	     std::to_string(hiddenCount + hiddenCardTitles.size()) +
+	     "</b>)<span class=\"dim\" id=\"hiddenImpact\"></span>"
 	     "</summary><div class=\"advice\">Hidden cards and sources are left out of the report. Show puts "
 	     "one back.</div><ul id=\"hiddenList\">";
 	for (const auto &entry : hiddenCardTitles) {
@@ -1223,20 +1038,10 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 	/* Hide and Show buttons. They only work inside the Tune-Up window in
 	 * OBS, where the plug-in reads the page title as a message. */
 	h += "<script>(function(){"
-	     "var ms=document.getElementById('moreScenes');"
-	     "if(ms)ms.addEventListener('click',function(){document.getElementById('sceneTable').className='all';"
-	     "ms.style.display='none';});"
 	     "if(location.search.indexOf('inobs=1')<0)return;"
 	     "document.body.classList.add('inobs');"
 	     "var seq=0;function send(cmd,ids){seq++;document.title='tuneup|'+cmd+'|'+ids+'|'+seq;}"
-	     "var per=document.getElementById('per'),go=document.getElementById('offline');"
-	     "function est(){var n=parseInt(document.body.getAttribute('data-scenecount'),10)||0;"
-	     "var s=n*(parseInt(per.value,10)+parseInt(document.body.getAttribute('data-settle'),10));"
-	     "document.getElementById('est').textContent=s<90?s+' seconds':Math.round(s/60)+' minutes';}"
-	     "per.addEventListener('change',est);est();"
-	     "if(document.body.getAttribute('data-busy')==='1'){go.disabled=true;"
-	     "document.getElementById('busyNote').style.display='block';}"
-	     "go.addEventListener('click',function(){if(!go.disabled){go.disabled=true;send('offline',per.value);}});"
+	     "window.tuSend=send;"
 	     "function num(id,d){var e=document.getElementById(id);e.textContent=String(Math.max(0,"
 	     "parseInt(e.textContent,10)+d));}"
 	     "function refresh(card){var n=card.querySelectorAll('li').length;"
@@ -1278,6 +1083,11 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 	     "row.parentNode.removeChild(row);}"
 	     "else{var card=row.closest('.group');row.parentNode.removeChild(row);refresh(card);}"
 	     "}});})();</script>";
+
+	/* The test parts of the page: their data, then the script that draws
+	 * them. */
+	h += "<div id=\"tu-modal\"></div><script>window.TU=" + pageJson + ";</script><script>" + pageScript +
+	     "</script>";
 
 	h += "</body></html>";
 	return h;
@@ -1425,6 +1235,322 @@ static void saveHidden()
 	obs_data_release(data);
 	bfree(dir);
 	bfree(file);
+}
+
+/* ------------------------------------------------------------------ */
+/* Saved settings and test runs                                        */
+
+static void loadState()
+{
+	char *file = obs_module_config_path("settings.json");
+	if (file) {
+		obs_data_t *data = obs_data_create_from_json_file_safe(file, "bak");
+		if (data) {
+			const int seconds = (int)obs_data_get_int(data, "test_seconds");
+			if (seconds == 15 || seconds == 30 || seconds == 60 || seconds == 120)
+				testSeconds = seconds;
+			speedDown = obs_data_get_double(data, "speed_down");
+			speedUp = obs_data_get_double(data, "speed_up");
+			obs_data_release(data);
+		}
+		bfree(file);
+	}
+
+	file = obs_module_config_path("runs.json");
+	if (file) {
+		obs_data_t *data = obs_data_create_from_json_file_safe(file, "bak");
+		if (data) {
+			savedRuns = obs_data_get_array(data, "runs");
+			obs_data_release(data);
+		}
+		bfree(file);
+	}
+	if (!savedRuns)
+		savedRuns = obs_data_array_create();
+}
+
+static void saveJson(obs_data_t *data, const char *name)
+{
+	char *dir = obs_module_config_path("");
+	char *file = obs_module_config_path(name);
+	if (dir && file) {
+		os_mkdirs(dir);
+		if (!obs_data_save_json_safe(data, file, "tmp", "bak"))
+			obs_log(LOG_ERROR, "could not save %s", file);
+	}
+	bfree(dir);
+	bfree(file);
+}
+
+static void saveSettings()
+{
+	obs_data_t *data = obs_data_create();
+	obs_data_set_int(data, "test_seconds", testSeconds);
+	obs_data_set_double(data, "speed_down", speedDown);
+	obs_data_set_double(data, "speed_up", speedUp);
+	saveJson(data, "settings.json");
+	obs_data_release(data);
+}
+
+static void saveRuns()
+{
+	obs_data_t *data = obs_data_create();
+	obs_data_set_array(data, "runs", savedRuns);
+	saveJson(data, "runs.json");
+	obs_data_release(data);
+}
+
+static bool countItemEnum(obs_scene_t *, obs_sceneitem_t *, void *param)
+{
+	(*static_cast<size_t *>(param))++;
+	return true;
+}
+
+/* True when a scene has nothing in it. Looked at twice to be sure. */
+static bool sceneIsEmpty(obs_source_t *sceneSource)
+{
+	obs_scene_t *scene = obs_scene_from_source(sceneSource);
+	if (!scene)
+		return true;
+	for (int pass = 0; pass < 2; pass++) {
+		size_t count = 0;
+		obs_scene_enum_items(scene, countItemEnum, &count);
+		if (count > 0)
+			return false;
+	}
+	return true;
+}
+
+static const char *scaleName(enum obs_scale_type type)
+{
+	switch (type) {
+	case OBS_SCALE_POINT:
+		return "Point";
+	case OBS_SCALE_BILINEAR:
+		return "Bilinear";
+	case OBS_SCALE_BICUBIC:
+		return "Bicubic";
+	case OBS_SCALE_LANCZOS:
+		return "Lanczos";
+	case OBS_SCALE_AREA:
+		return "Area";
+	default:
+		return "";
+	}
+}
+
+/* The settings a test ran with, so the next run can list what changed. */
+static obs_data_t *buildSnapshot(const ScanData &data)
+{
+	obs_data_t *snap = obs_data_create();
+	obs_video_info ovi = {};
+	if (obs_get_video_info(&ovi)) {
+		obs_data_set_string(snap, "canvas",
+				    (std::to_string(ovi.base_width) + "x" + std::to_string(ovi.base_height)).c_str());
+		obs_data_set_string(
+			snap, "output",
+			(std::to_string(ovi.output_width) + "x" + std::to_string(ovi.output_height)).c_str());
+		obs_data_set_string(snap, "fps",
+				    num(ovi.fps_den ? (double)ovi.fps_num / (double)ovi.fps_den : 0.0, 0).c_str());
+		obs_data_set_string(snap, "scale", scaleName(ovi.scale_type));
+	}
+
+	obs_output_t *output = obs_frontend_get_streaming_output();
+	if (output) {
+		obs_encoder_t *encoder = obs_output_get_video_encoder(output);
+		if (encoder) {
+			const char *display = obs_encoder_get_display_name(obs_encoder_get_id(encoder));
+			obs_data_set_string(snap, "encoder", display ? display : obs_encoder_get_id(encoder));
+		}
+		obs_output_release(output);
+	}
+
+	obs_data_array_t *list = obs_data_array_create();
+	for (obs_source_t *key : data.order) {
+		const SourceInfo &s = data.sources.at(key);
+		if (s.uuid.empty())
+			continue;
+		obs_data_t *item = obs_data_create();
+		obs_data_set_string(item, "id", s.uuid.c_str());
+		obs_data_set_string(item, "n", s.name.c_str());
+		obs_data_set_int(item, "h", s.hidden == HiddenSetting::On ? 1 : s.hidden == HiddenSetting::Off ? 2 : 0);
+		obs_data_set_string(item, "hl", s.hiddenLabel.c_str());
+		obs_data_set_int(item, "w", s.width);
+		obs_data_set_int(item, "ht", s.height);
+		obs_data_set_int(item, "fb", s.fileBytes);
+		obs_data_set_int(item, "sc", (long long)scenesOf(s).size());
+		obs_data_array_t *filters = obs_data_array_create();
+		for (const FilterInfo &f : s.filters) {
+			obs_data_t *filter = obs_data_create();
+			obs_data_set_string(filter, "n", f.name.c_str());
+			obs_data_set_bool(filter, "on", f.enabled);
+			obs_data_array_push_back(filters, filter);
+			obs_data_release(filter);
+		}
+		obs_data_set_array(item, "f", filters);
+		obs_data_array_release(filters);
+		obs_data_array_push_back(list, item);
+		obs_data_release(item);
+	}
+	obs_data_set_array(snap, "src", list);
+	obs_data_array_release(list);
+	return snap;
+}
+
+/* Adds a finished test to the saved runs. */
+static void saveRun(const TestResult &t, obs_data_t *snapshot)
+{
+	long long number = 1;
+	const size_t have = obs_data_array_count(savedRuns);
+	if (have > 0) {
+		obs_data_t *last = obs_data_array_item(savedRuns, have - 1);
+		number = obs_data_get_int(last, "n") + 1;
+		obs_data_release(last);
+	}
+
+	obs_data_t *run = obs_data_create();
+	obs_data_set_int(run, "n", number);
+	obs_data_set_string(run, "when", t.when.c_str());
+	obs_data_set_bool(run, "live", t.live);
+	obs_data_set_bool(run, "stopped", t.stopped);
+	obs_data_set_int(run, "seconds", t.secondsPerScene);
+	obs_data_set_int(run, "planned", (long long)t.scenesPlanned);
+	obs_data_set_int(run, "skippedEmpty", (long long)t.skippedEmpty);
+	obs_data_set_double(run, "fps", t.targetFps);
+	obs_data_set_double(run, "ramTotal", (double)os_get_sys_total_size());
+	if (snapshot)
+		obs_data_set_obj(run, "snap", snapshot);
+
+	obs_data_array_t *scenes = obs_data_array_create();
+	for (const SceneResult &s : t.scenes) {
+		obs_data_t *scene = obs_data_create();
+		obs_data_set_string(scene, "name", s.name.c_str());
+		obs_data_set_string(scene, "uuid", s.uuid.c_str());
+		obs_data_set_double(scene, "ms", s.frameMs);
+		obs_data_set_int(scene, "frames", s.frames);
+		obs_data_set_int(scene, "missed", s.missed);
+		obs_data_set_double(scene, "obsCpu", s.obsCpu);
+		obs_data_set_double(scene, "pcCpu", s.pcCpu);
+		obs_data_set_double(scene, "pcPeak", s.pcCpuPeak);
+		obs_data_set_double(scene, "brCpu", s.browserCpu);
+		obs_data_set_double(scene, "ram", s.ramUsed);
+		obs_data_set_double(scene, "obsMem", s.obsMemory);
+		obs_data_set_double(scene, "brMem", s.browserMemory);
+		obs_data_set_double(scene, "fps", s.fps);
+		obs_data_set_bool(scene, "havePc", s.havePc);
+		obs_data_set_bool(scene, "haveBr", s.haveBrowser);
+		if (t.live) {
+			obs_data_set_int(scene, "encFrames", s.encoderFrames);
+			obs_data_set_int(scene, "skipped", s.skipped);
+			obs_data_set_int(scene, "netFrames", s.streamFrames);
+			obs_data_set_int(scene, "dropped", s.dropped);
+			obs_data_set_double(scene, "mbps", s.mbps);
+		}
+		obs_data_array_t *costs = obs_data_array_create();
+		for (const auto &entry : s.sources) {
+			/* Too small to matter, and it keeps the file small. */
+			if (entry.second.cpuMs + entry.second.gpuMs < 0.02)
+				continue;
+			obs_data_t *cost = obs_data_create();
+			obs_data_set_string(cost, "id", entry.first.c_str());
+			obs_data_set_string(cost, "name", entry.second.name.c_str());
+			obs_data_set_string(cost, "type", entry.second.type.c_str());
+			obs_data_set_double(cost, "cpu", entry.second.cpuMs);
+			obs_data_set_double(cost, "gpu", entry.second.gpuMs);
+			obs_data_array_push_back(costs, cost);
+			obs_data_release(cost);
+		}
+		obs_data_set_array(scene, "src", costs);
+		obs_data_array_release(costs);
+		obs_data_array_push_back(scenes, scene);
+		obs_data_release(scene);
+	}
+	obs_data_set_array(run, "scenes", scenes);
+	obs_data_array_release(scenes);
+
+	obs_data_array_push_back(savedRuns, run);
+	obs_data_release(run);
+	while (obs_data_array_count(savedRuns) > MAX_SAVED_RUNS)
+		obs_data_array_erase(savedRuns, 0);
+	saveRuns();
+}
+
+/* Everything report.js needs, as JSON. */
+static std::string buildPageData(const ScanData &data)
+{
+	obs_data_t *page = obs_data_create();
+	obs_data_set_string(page, "version", DISPLAY_VERSION);
+	obs_data_set_bool(page, "streaming", obs_frontend_streaming_active());
+	obs_data_set_bool(page, "recording", obs_frontend_recording_active());
+	obs_data_set_int(page, "settle", SETTLE_SECONDS);
+	obs_data_set_int(page, "testSeconds", testSeconds);
+	obs_data_set_double(page, "speedDown", speedDown);
+	obs_data_set_double(page, "speedUp", speedUp);
+
+	long long testScenes = 0;
+	long long emptyScenes = 0;
+	struct obs_frontend_source_list scenes = {};
+	obs_frontend_get_scenes(&scenes);
+	for (size_t i = 0; i < scenes.sources.num; i++) {
+		if (sceneIsEmpty(scenes.sources.array[i]))
+			emptyScenes++;
+		else
+			testScenes++;
+	}
+	obs_frontend_source_list_free(&scenes);
+	obs_data_set_int(page, "testScenes", testScenes);
+	obs_data_set_int(page, "emptyScenes", emptyScenes);
+
+	obs_data_array_t *hiddenList = obs_data_array_create();
+	for (const std::string &uuid : hiddenUuids) {
+		obs_data_t *item = obs_data_create();
+		obs_data_set_string(item, "id", uuid.c_str());
+		obs_data_array_push_back(hiddenList, item);
+		obs_data_release(item);
+	}
+	obs_data_set_array(page, "hidden", hiddenList);
+	obs_data_array_release(hiddenList);
+
+	obs_data_array_t *sources = obs_data_array_create();
+	for (obs_source_t *key : data.order) {
+		const SourceInfo &s = data.sources.at(key);
+		if (s.uuid.empty() || !s.hasVideo)
+			continue;
+		obs_data_t *item = obs_data_create();
+		obs_data_set_string(item, "id", s.uuid.c_str());
+		obs_data_set_string(item, "name", s.name.c_str());
+		obs_data_set_string(item, "type", s.typeLabel.c_str());
+		obs_data_array_t *filters = obs_data_array_create();
+		for (const FilterInfo &f : s.filters) {
+			obs_data_t *filter = obs_data_create();
+			obs_data_set_string(filter, "name", f.name.c_str());
+			obs_data_set_string(filter, "kind", f.kind.c_str());
+			obs_data_set_bool(filter, "on", f.enabled);
+			obs_data_array_push_back(filters, filter);
+			obs_data_release(filter);
+		}
+		obs_data_set_array(item, "filters", filters);
+		obs_data_array_release(filters);
+		obs_data_array_push_back(sources, item);
+		obs_data_release(item);
+	}
+	obs_data_set_array(page, "sources", sources);
+	obs_data_array_release(sources);
+
+	if (savedRuns)
+		obs_data_set_array(page, "runs", savedRuns);
+
+	const char *json = obs_data_get_json(page);
+	std::string out = json ? json : "{}";
+	obs_data_release(page);
+
+	/* The JSON sits inside a script tag, so nothing in it may close one. */
+	size_t at = 0;
+	while ((at = out.find("</", at)) != std::string::npos) {
+		out.replace(at, 2, "<\\/");
+		at += 3;
+	}
+	return out;
 }
 
 static void runSettingsScan(void *);
@@ -1592,15 +1718,27 @@ struct PcSampler {
 
 struct TestState {
 	bool running = false;
+	bool live = false;        /* a live test: the stream is measured too */
+	bool endStream = false;   /* end the stream when the test is done */
+	bool waiting = false;     /* waiting for the stream to start */
+	bool streamEnded = false; /* the stream stopped on its own */
+	int waited = 0;
 	std::vector<obs_source_t *> scenes; /* each one holds a reference */
 	obs_source_t *original = nullptr;
+	obs_data_t *snapshot = nullptr;
 	size_t index = 0;
 	int elapsed = 0;      /* seconds in the current scene */
-	int totalElapsed = 0; /* seconds since the test started */
+	int totalElapsed = 0; /* seconds since measuring started */
 	os_cpu_usage_info_t *cpu = nullptr;
 	PcSampler pc;
 	uint32_t startFrames = 0;
 	uint32_t startMissed = 0;
+	uint32_t startEncoderFrames = 0;
+	uint32_t startSkipped = 0;
+	int startStreamFrames = 0;
+	int startDropped = 0;
+	uint64_t startBytes = 0;
+	uint64_t startTime = 0;
 	SceneResult current;
 	TestResult result;
 	QPointer<QDialog> dialog;
@@ -1612,6 +1750,9 @@ struct TestState {
 
 static TestState test;
 
+/* How long to wait for the stream to start before giving up. */
+static const int STREAM_START_SECONDS = 45;
+
 #ifdef TUNEUP_SOURCE_PROFILER
 static void activeSourceEnum(obs_source_t *, obs_source_t *child, void *param)
 {
@@ -1621,6 +1762,34 @@ static void activeSourceEnum(obs_source_t *, obs_source_t *child, void *param)
 		list->push_back(child);
 }
 #endif
+
+/* Where the frame and stream counters stand, read when a scene has settled
+ * and again when it is done. */
+static void readCounters(uint32_t &frames, uint32_t &missed, uint32_t &encoderFrames, uint32_t &skipped,
+			 int &streamFrames, int &dropped, uint64_t &bytes)
+{
+	frames = obs_get_total_frames();
+	missed = obs_get_lagged_frames();
+	encoderFrames = 0;
+	skipped = 0;
+	streamFrames = 0;
+	dropped = 0;
+	bytes = 0;
+	if (!test.live)
+		return;
+	video_t *video = obs_get_video();
+	if (video) {
+		encoderFrames = video_output_get_total_frames(video);
+		skipped = video_output_get_skipped_frames(video);
+	}
+	obs_output_t *output = obs_frontend_get_streaming_output();
+	if (output) {
+		streamFrames = obs_output_get_total_frames(output);
+		dropped = obs_output_get_frames_dropped(output);
+		bytes = obs_output_get_total_bytes(output);
+		obs_output_release(output);
+	}
+}
 
 /* One second's worth of numbers for the scene being measured. */
 static void takeSample(double obsCpu)
@@ -1687,8 +1856,22 @@ static void finishScene()
 			entry.second.cpuMs /= n;
 			entry.second.gpuMs /= n;
 		}
-		r.frames = obs_get_total_frames() - test.startFrames;
-		r.missed = obs_get_lagged_frames() - test.startMissed;
+
+		uint32_t frames, missed, encoderFrames, skipped;
+		int streamFrames, dropped;
+		uint64_t bytes;
+		readCounters(frames, missed, encoderFrames, skipped, streamFrames, dropped, bytes);
+		r.frames = frames - test.startFrames;
+		r.missed = missed - test.startMissed;
+		if (test.live) {
+			r.encoderFrames = encoderFrames - test.startEncoderFrames;
+			r.skipped = skipped - test.startSkipped;
+			r.streamFrames = std::max(0, streamFrames - test.startStreamFrames);
+			r.dropped = std::max(0, dropped - test.startDropped);
+			const double seconds = (double)(os_gettime_ns() - test.startTime) / 1000000000.0;
+			if (seconds > 0.0 && bytes >= test.startBytes)
+				r.mbps = (double)(bytes - test.startBytes) * 8.0 / seconds / 1000000.0;
+		}
 		test.result.scenes.push_back(r);
 	}
 	test.current = SceneResult();
@@ -1699,6 +1882,7 @@ static void beginScene()
 	obs_source_t *scene = test.scenes[test.index];
 	test.current = SceneResult();
 	test.current.name = safe(obs_source_get_name(scene));
+	test.current.uuid = safe(obs_source_get_uuid(scene));
 	test.elapsed = 0;
 	obs_frontend_set_current_scene(scene);
 }
@@ -1714,7 +1898,11 @@ static void updateProgress()
 	}
 	if (test.timeLeft)
 		test.timeLeft->setText(QString("%1:%2 left").arg(left / 60).arg(left % 60, 2, 10, QChar('0')));
-	if (test.sceneStatus && test.index < test.scenes.size()) {
+	if (!test.sceneStatus)
+		return;
+	if (test.waiting) {
+		test.sceneStatus->setText("Starting your stream");
+	} else if (test.index < test.scenes.size()) {
 		QString name = QString::fromUtf8(obs_source_get_name(test.scenes[test.index]));
 		if (name.size() > 34)
 			name = name.left(33) + QString::fromUtf8("\xE2\x80\xA6");
@@ -1753,12 +1941,22 @@ static void finishTest(bool stopped, bool showResults)
 		obs_source_release(scene);
 	test.scenes.clear();
 
+	/* End the stream when the streamer asked for that, or when Tune-Up
+	 * started it and the test was stopped before it was up. */
+	if (test.live && showResults && !test.streamEnded &&
+	    (test.waiting || (test.endStream && obs_frontend_streaming_active())))
+		obs_frontend_streaming_stop();
+
 	test.result.stopped = stopped;
 	test.result.valid = !test.result.scenes.empty();
 	if (test.result.valid)
-		lastTest = test.result;
-	obs_log(LOG_INFO, "offline test %s: %zu of %zu scenes measured", stopped ? "stopped" : "finished",
-		test.result.scenes.size(), test.result.scenesPlanned);
+		saveRun(test.result, test.snapshot);
+	if (test.snapshot) {
+		obs_data_release(test.snapshot);
+		test.snapshot = nullptr;
+	}
+	obs_log(LOG_INFO, "%s test %s: %zu of %zu scenes measured", test.live ? "live" : "offline",
+		stopped ? "stopped" : "finished", test.result.scenes.size(), test.result.scenesPlanned);
 	test.result = TestResult();
 	test.current = SceneResult();
 
@@ -1780,6 +1978,21 @@ static void onTestTick()
 	if (!test.running)
 		return;
 
+	/* A live test doesn't start measuring until the stream is up. */
+	if (test.waiting) {
+		test.waited++;
+		if (obs_frontend_streaming_active()) {
+			test.waiting = false;
+			beginScene();
+		} else if (test.waited >= STREAM_START_SECONDS) {
+			obs_log(LOG_WARNING, "live test: the stream did not start, so the test was stopped");
+			finishTest(true, true);
+			return;
+		}
+		updateProgress();
+		return;
+	}
+
 	test.elapsed++;
 	test.totalElapsed++;
 
@@ -1789,8 +2002,9 @@ static void onTestTick()
 	test.pc.sample();
 
 	if (test.elapsed == SETTLE_SECONDS) {
-		test.startFrames = obs_get_total_frames();
-		test.startMissed = obs_get_lagged_frames();
+		readCounters(test.startFrames, test.startMissed, test.startEncoderFrames, test.startSkipped,
+			     test.startStreamFrames, test.startDropped, test.startBytes);
+		test.startTime = os_gettime_ns();
 	} else if (test.elapsed > SETTLE_SECONDS) {
 		takeSample(obsCpu);
 	}
@@ -1847,7 +2061,7 @@ static void showProgressWindow()
 	layout->setSpacing(12);
 
 	QHBoxLayout *top = new QHBoxLayout();
-	QLabel *title = new QLabel("Offline test running", dialog);
+	QLabel *title = new QLabel(test.live ? "Live test running" : "Offline test running", dialog);
 	title->setStyleSheet("font-size:18px;font-weight:700;");
 	QLabel *timeLeft = new QLabel(dialog);
 	timeLeft->setStyleSheet("color:#8c95a3;");
@@ -1864,6 +2078,13 @@ static void showProgressWindow()
 	layout->addWidget(stageRow(dialog, "#3DFF7A", "Settings scan", new QLabel("Done")));
 	layout->addWidget(stageRow(dialog, "#14D9C4", "Measuring scenes", sceneStatus));
 	layout->addWidget(stageRow(dialog, "#4a505c", "Building report", new QLabel("Waiting")));
+
+	QLabel *note = new QLabel("Leave the PC alone until this finishes. Anything else you do on it is counted "
+				  "in the CPU numbers.",
+				  dialog);
+	note->setWordWrap(true);
+	note->setStyleSheet("color:#8c95a3;font-size:13px;");
+	layout->addWidget(note);
 
 	QHBoxLayout *bottom = new QHBoxLayout();
 	QPushButton *stop = new QPushButton("Stop test", dialog);
@@ -1890,38 +2111,60 @@ static void showProgressWindow()
 	timer->start();
 }
 
-/* Switches through every scene in the order of the Scenes list and measures
- * each one. Nothing is streamed or recorded. */
-static void startOfflineTest(int seconds)
+/* Switches through every scene that has something in it, in the order of
+ * the Scenes list, and measures each one. An offline test streams and
+ * records nothing. A live test measures the stream as well, and starts it
+ * first if the streamer isn't live yet. */
+static void startTest(bool live, int seconds, bool endStream)
 {
 	if (test.running)
 		return;
 	if (seconds != 15 && seconds != 30 && seconds != 60 && seconds != 120)
 		seconds = 30;
-	testSeconds = seconds;
+	if (seconds != testSeconds) {
+		testSeconds = seconds;
+		saveSettings();
+	}
 
-	/* Switching scenes would change a running stream or recording. */
-	if (obs_frontend_streaming_active() || obs_frontend_recording_active()) {
+	/* An offline test switches scenes, which would change a running
+	 * stream or recording. */
+	if (!live && (obs_frontend_streaming_active() || obs_frontend_recording_active())) {
 		runSettingsScan(nullptr);
 		return;
 	}
 
 	test = TestState();
+	test.live = live;
+	test.endStream = live && endStream;
+
 	struct obs_frontend_source_list scenes = {};
 	obs_frontend_get_scenes(&scenes);
 	for (size_t i = 0; i < scenes.sources.num; i++) {
+		/* Empty scenes are skipped: there is nothing in them to measure. */
+		if (sceneIsEmpty(scenes.sources.array[i])) {
+			test.result.skippedEmpty++;
+			continue;
+		}
 		obs_source_t *scene = obs_source_get_ref(scenes.sources.array[i]);
 		if (scene)
 			test.scenes.push_back(scene);
 	}
 	obs_frontend_source_list_free(&scenes);
-	if (test.scenes.empty())
+	if (test.scenes.empty()) {
+		test = TestState();
 		return;
+	}
+
+	ScanData scan;
+	obs_enum_scenes(sceneEnum, &scan);
+	obs_enum_sources(inputEnum, &scan);
+	test.snapshot = buildSnapshot(scan);
 
 	obs_video_info ovi = {};
 	if (obs_get_video_info(&ovi) && ovi.fps_den)
 		test.result.targetFps = (double)ovi.fps_num / (double)ovi.fps_den;
 	test.result.when = stampText();
+	test.result.live = live;
 	test.result.secondsPerScene = seconds;
 	test.result.scenesPlanned = test.scenes.size();
 
@@ -1933,9 +2176,51 @@ static void startOfflineTest(int seconds)
 #endif
 	test.running = true;
 
-	obs_log(LOG_INFO, "offline test started: %zu scenes, %d seconds each", test.scenes.size(), seconds);
-	beginScene();
+	obs_log(LOG_INFO, "%s test started: %zu scenes, %d seconds each, %zu empty scenes skipped",
+		live ? "live" : "offline", test.scenes.size(), seconds, test.result.skippedEmpty);
+
+	if (live && !obs_frontend_streaming_active()) {
+		/* OBS may ask its own questions here before it goes live. */
+		test.waiting = true;
+		obs_frontend_streaming_start();
+	} else {
+		beginScene();
+	}
 	showProgressWindow();
+}
+
+/* Switches OBS to a scene picked in the report. */
+static void goToScene(const std::string &uuid)
+{
+	if (uuid.empty() || blocksSceneSwitch())
+		return;
+	struct obs_frontend_source_list scenes = {};
+	obs_frontend_get_scenes(&scenes);
+	for (size_t i = 0; i < scenes.sources.num; i++) {
+		obs_source_t *scene = scenes.sources.array[i];
+		if (uuid != safe(obs_source_get_uuid(scene)))
+			continue;
+		if (obs_frontend_preview_program_mode_active())
+			obs_frontend_set_current_preview_scene(scene);
+		else
+			obs_frontend_set_current_scene(scene);
+		break;
+	}
+	obs_frontend_source_list_free(&scenes);
+}
+
+static void openWebAddress(const char *address)
+{
+#ifdef _WIN32
+	wchar_t *wide = nullptr;
+	os_utf8_to_wcs_ptr(address, 0, &wide);
+	if (wide) {
+		ShellExecuteW(nullptr, L"open", wide, nullptr, nullptr, SW_SHOWNORMAL);
+		bfree(wide);
+	}
+#else
+	UNUSED_PARAMETER(address);
+#endif
 }
 
 /* Messages from the report page: "tuneup|hide|<ids>|<n>" or
@@ -1951,10 +2236,40 @@ static void onPageMessage(const QString &title)
 	if (ids.isEmpty())
 		return;
 
-	if (command == "offline") {
+	if (command == "offline" || command == "live") {
+		const bool live = command == "live";
 		const int seconds = ids[0].toInt();
+		const bool endStream = ids.size() > 1 && ids[1] == "1";
 		/* Started after this message has finished being handled. */
-		QTimer::singleShot(0, qApp, [seconds]() { startOfflineTest(seconds); });
+		QTimer::singleShot(0, qApp, [live, seconds, endStream]() { startTest(live, seconds, endStream); });
+		return;
+	}
+	if (command == "seconds") {
+		const int seconds = ids[0].toInt();
+		if (seconds == 15 || seconds == 30 || seconds == 60 || seconds == 120) {
+			testSeconds = seconds;
+			saveSettings();
+		}
+		return;
+	}
+	if (command == "speed") {
+		if (ids.size() > 1) {
+			const double down = ids[0].toDouble();
+			const double up = ids[1].toDouble();
+			if (down > 0.0 && up > 0.0) {
+				speedDown = down;
+				speedUp = up;
+				saveSettings();
+			}
+		}
+		return;
+	}
+	if (command == "openspeed") {
+		openWebAddress("https://www.speedtest.net/");
+		return;
+	}
+	if (command == "scene") {
+		goToScene(ids[0].toStdString());
 		return;
 	}
 
@@ -2066,7 +2381,7 @@ static void runSettingsScan(void *)
 	const bool haveVideo = obs_get_video_info(&ovi);
 
 	const std::vector<Group> groups = runChecks(data, ovi, haveVideo);
-	const std::string report = buildReport(data, groups, ovi, haveVideo);
+	const std::string report = buildReport(data, groups, ovi, haveVideo, buildPageData(data));
 
 	char *dir = obs_module_config_path("");
 	char *file = obs_module_config_path("report.html");
@@ -2098,6 +2413,12 @@ static void onFrontendEvent(enum obs_frontend_event event, void *)
 	 * closes or loads another scene collection. */
 	if (event == OBS_FRONTEND_EVENT_EXIT || event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP)
 		finishTest(true, false);
+	/* The stream ended during a live test, so there is nothing left to
+	 * measure. What was measured is kept. */
+	if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPED && test.running && test.live) {
+		test.streamEnded = true;
+		finishTest(true, true);
+	}
 	if (event == OBS_FRONTEND_EVENT_EXIT && tuneUpWindow)
 		tuneUpWindow->close();
 }
@@ -2105,6 +2426,7 @@ static void onFrontendEvent(enum obs_frontend_event event, void *)
 bool obs_module_load(void)
 {
 	loadHidden();
+	loadState();
 	obs_frontend_add_event_callback(onFrontendEvent, nullptr);
 	obs_frontend_add_tools_menu_item("Tune-Up", runSettingsScan, nullptr);
 	obs_log(LOG_INFO, "plugin loaded successfully (version %s, %s)", PLUGIN_VERSION, DISPLAY_VERSION);
@@ -2113,5 +2435,9 @@ bool obs_module_load(void)
 
 void obs_module_unload(void)
 {
+	if (savedRuns) {
+		obs_data_array_release(savedRuns);
+		savedRuns = nullptr;
+	}
 	obs_log(LOG_INFO, "plugin unloaded");
 }
