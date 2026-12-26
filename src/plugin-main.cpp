@@ -39,6 +39,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -57,7 +58,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-static const char *DISPLAY_VERSION = "beta 00.01.00";
+static const char *DISPLAY_VERSION = "beta 00.01.01";
 
 /* ------------------------------------------------------------------ */
 /* Data collected by the scan                                          */
@@ -385,6 +386,9 @@ static std::string joinNames(const std::vector<std::string> &names)
 /* Sources the streamer chose to hide from the report. Saved between runs. */
 static std::set<std::string> hiddenUuids;
 
+/* Whole cards the streamer chose to hide, by the card's key. */
+static std::set<std::string> hiddenCards;
+
 static bool isHidden(const SourceInfo &s)
 {
 	return !s.uuid.empty() && hiddenUuids.count(s.uuid) > 0;
@@ -703,6 +707,12 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 	     "th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #232831;vertical-align:top}"
 	     "th{color:#8c95a3;font-weight:600}"
 	     ".off{color:#FF9F0A}.on{color:#3DFF7A}.dim{color:#8c95a3}"
+	     ".right{display:flex;align-items:center;gap:10px}"
+	     ".hidecard,.unhidecard{display:none;background:none;border:1px solid #2a303a;color:#c9d0da;"
+	     "border-radius:7px;padding:1px 9px;font-size:12px;cursor:pointer}"
+	     ".unhidecard{float:right;margin-left:10px}"
+	     ".hidecard:hover,.unhidecard:hover{border-color:#14D9C4;color:#14D9C4}"
+	     "body.inobs .hidecard,body.inobs .unhidecard{display:inline-block}"
 	     ".hide,.unhide{display:none;float:right;background:none;border:1px solid #2a303a;color:#c9d0da;"
 	     "border-radius:7px;padding:1px 9px;font-size:12px;cursor:pointer;margin-left:10px}"
 	     ".hide:hover,.unhide:hover{border-color:#14D9C4;color:#14D9C4}"
@@ -753,6 +763,9 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 	if (groups.empty())
 		h += "<div class=\"dim\">Nothing flagged by the settings scan.</div>";
 
+	/* Titles of the hidden cards, for the list at the bottom. */
+	std::vector<std::pair<std::string, std::string>> hiddenCardTitles;
+
 	for (const Group &g : groups) {
 		const std::string sev = g.def->severity;
 		std::string title = g.items.size() == 1 ? g.def->one : g.def->many;
@@ -760,9 +773,16 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 		if (mark != std::string::npos)
 			title.replace(mark, 3, std::to_string(g.items.size()));
 
-		h += "<div class=\"card group " + sev + "\" data-one=\"" + html(g.def->one) + "\" data-many=\"" +
-		     html(g.def->many) + "\"><div class=\"row\"><div class=\"title\">" + html(title) +
-		     "</div><div class=\"tag t-" + sev + "\">" + (sev == "info" ? "FYI" : html(sev)) + "</div></div>";
+		if (hiddenCards.count(g.def->key) > 0) {
+			hiddenCardTitles.push_back({g.def->key, title});
+			continue;
+		}
+
+		h += "<div class=\"card group " + sev + "\" data-key=\"" + html(g.def->key) + "\" data-one=\"" +
+		     html(g.def->one) + "\" data-many=\"" + html(g.def->many) +
+		     "\"><div class=\"row\"><div class=\"title\">" + html(title) +
+		     "</div><div class=\"right\"><button class=\"hidecard\">Hide</button><div class=\"tag t-" + sev +
+		     "\">" + (sev == "info" ? "FYI" : html(sev)) + "</div></div></div>";
 		h += "<div class=\"advice\">" + html(g.def->advice) + "</div>";
 
 		std::string list = "<ul>";
@@ -850,11 +870,32 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 	h += "</table></details></div>";
 
 	/* Sources the streamer hid. Collapsed, at the bottom. */
-	h += "<h2>Hidden sources</h2><div class=\"card\"><details><summary>Hidden sources (<b class=\"n\" "
+	/* A hidden card that has nothing in it right now is still listed, so
+	 * it can always be shown again. */
+	for (const GroupDef &def : GROUP_DEFS) {
+		if (hiddenCards.count(def.key) == 0)
+			continue;
+		bool listed = false;
+		for (const auto &entry : hiddenCardTitles)
+			listed = listed || entry.first == def.key;
+		if (!listed) {
+			std::string title = def.many;
+			const size_t mark = title.find("%zu");
+			if (mark != std::string::npos)
+				title.replace(mark, 3, "0");
+			hiddenCardTitles.push_back({def.key, title});
+		}
+	}
+
+	h += "<h2>Hidden</h2><div class=\"card\"><details><summary>Hidden cards and sources (<b class=\"n\" "
 	     "id=\"hiddenCount\">" +
-	     std::to_string(hiddenCount) +
-	     "</b>)</summary><div class=\"advice\">Hidden sources are left out of the report. Show puts one "
-	     "back.</div><ul id=\"hiddenList\">";
+	     std::to_string(hiddenCount + hiddenCardTitles.size()) +
+	     "</b>)</summary><div class=\"advice\">Hidden cards and sources are left out of the report. Show puts "
+	     "one back.</div><ul id=\"hiddenList\">";
+	for (const auto &entry : hiddenCardTitles) {
+		h += "<li data-card=\"" + html(entry.first) + "\"><button class=\"unhidecard\">Show</button>" +
+		     html(entry.second) + " <span>&middot; whole card</span></li>";
+	}
 	for (obs_source_t *key : data.order) {
 		const SourceInfo &s = data.sources.at(key);
 		if (!isHidden(s))
@@ -879,6 +920,14 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 	     "var b=card.querySelector('summary .n');if(b)b.textContent=n;}"
 	     "document.addEventListener('click',function(ev){var el=ev.target;"
 	     "if(el.classList.contains('unhide')){send('show',el.parentNode.getAttribute('data-uuids'));return;}"
+	     "if(el.classList.contains('unhidecard')){send('showcard',el.parentNode.getAttribute('data-card'));"
+	     "return;}"
+	     "if(el.classList.contains('hidecard')){var c=el.closest('.group');var k=c.getAttribute('data-key');"
+	     "send('hidecard',k);var hl=document.createElement('li');hl.setAttribute('data-card',k);"
+	     "var hb=document.createElement('button');hb.className='unhidecard';hb.textContent='Show';"
+	     "hl.appendChild(hb);hl.appendChild(document.createTextNode(c.querySelector('.title').textContent+"
+	     "' \\u00b7 whole card'));var list=document.getElementById('hiddenList');"
+	     "list.insertBefore(hl,list.firstChild);num('hiddenCount',1);c.parentNode.removeChild(c);return;}"
 	     "if(el.classList.contains('src')){var h0=el.closest('[data-uuids]');"
 	     "send('goto',h0.getAttribute('data-uuids').split(',')[0]);"
 	     "var cell=el.parentNode;var w=cell.querySelector('.where');"
@@ -980,6 +1029,7 @@ static std::string fileUrl(const std::string &path)
 static void loadHidden()
 {
 	hiddenUuids.clear();
+	hiddenCards.clear();
 	char *file = obs_module_config_path("hidden.json");
 	if (!file)
 		return;
@@ -987,6 +1037,18 @@ static void loadHidden()
 	bfree(file);
 	if (!data)
 		return;
+	obs_data_array_t *cards = obs_data_get_array(data, "cards");
+	const size_t cardCount = cards ? obs_data_array_count(cards) : 0;
+	for (size_t i = 0; i < cardCount; i++) {
+		obs_data_t *item = obs_data_array_item(cards, i);
+		const char *key = obs_data_get_string(item, "key");
+		if (key && *key)
+			hiddenCards.insert(key);
+		obs_data_release(item);
+	}
+	if (cards)
+		obs_data_array_release(cards);
+
 	obs_data_array_t *list = obs_data_get_array(data, "hidden");
 	const size_t count = list ? obs_data_array_count(list) : 0;
 	for (size_t i = 0; i < count; i++) {
@@ -1021,6 +1083,16 @@ static void saveHidden()
 		obs_data_release(item);
 	}
 	obs_data_set_array(data, "hidden", list);
+
+	obs_data_array_t *cards = obs_data_array_create();
+	for (const std::string &key : hiddenCards) {
+		obs_data_t *item = obs_data_create();
+		obs_data_set_string(item, "key", key.c_str());
+		obs_data_array_push_back(cards, item);
+		obs_data_release(item);
+	}
+	obs_data_set_array(data, "cards", cards);
+	obs_data_array_release(cards);
 	if (!obs_data_save_json_safe(data, file, "tmp", "bak"))
 		obs_log(LOG_ERROR, "could not save the hidden sources list to %s", file);
 	obs_data_array_release(list);
@@ -1108,6 +1180,19 @@ static void onPageMessage(const QString &title)
 	const QStringList ids = parts[2].split(',', Qt::SkipEmptyParts);
 	if (ids.isEmpty())
 		return;
+
+	if (command == "hidecard") {
+		hiddenCards.insert(ids[0].toStdString());
+		saveHidden();
+		return;
+	}
+	if (command == "showcard") {
+		hiddenCards.erase(ids[0].toStdString());
+		saveHidden();
+		if (tuneUpWindow)
+			QTimer::singleShot(0, tuneUpWindow, []() { runSettingsScan(nullptr); });
+		return;
+	}
 
 	if (command == "goto") {
 		goToSource(ids[0].toStdString());
