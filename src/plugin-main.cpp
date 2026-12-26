@@ -77,7 +77,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-static const char *DISPLAY_VERSION = "beta 00.03.00";
+static const char *DISPLAY_VERSION = "beta 00.03.01";
 
 /* ------------------------------------------------------------------ */
 /* Data collected by the scan                                          */

@@ -60,11 +60,13 @@ justify-content:center;z-index:20}
 .wlist{list-style:disc;padding-left:20px;margin:8px 0 12px}
 .wlist li{border:none;padding:3px 0}
 .link{color:#2E9BFF;text-decoration:underline;cursor:pointer;font-weight:600}
-.fields{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-top:12px}
 .fields label{color:#8c95a3;font-size:13px}
+.win,.win *{box-sizing:border-box}
+.fields label{display:block;min-width:0}
 .field{display:flex;align-items:center;background:#11141a;border:1px solid #2a303a;border-radius:9px;padding:0 10px;
 margin-top:4px}
-.field input{border:none;background:none;flex:1;min-width:0;font-size:17px;font-weight:700;padding:9px 0;outline:none}
+.field input{border:none;background:none;flex:1;min-width:0;width:100%;font-size:17px;font-weight:700;padding:9px 0;outline:none}
 .field i{font-style:normal;color:#8c95a3}
 .check{display:flex;align-items:center;gap:8px;margin-top:4px}
 .check input{accent-color:#14D9C4;width:16px;height:16px}
