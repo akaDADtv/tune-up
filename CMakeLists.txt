@@ -36,4 +36,10 @@ endif()
 
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.cpp src/browser-panel.hpp src/tuneup-bridge.hpp)
 
+# Where shared test results are sent. It is set when the plug-in is built and kept out of the source.
+# Without it, the sharing parts of Tune-Up never show.
+if(DEFINED ENV{TUNEUP_RESULTS_URL} AND NOT "$ENV{TUNEUP_RESULTS_URL}" STREQUAL "")
+  target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE TUNEUP_RESULTS_URL="$ENV{TUNEUP_RESULTS_URL}")
+endif()
+
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

@@ -87,3 +87,33 @@ button.keep:hover,button.keepcard:hover{border-color:#2E9BFF;color:#2E9BFF}
 td .unkeep{margin-top:0;padding:2px 10px;font-size:12px}
 #browserTable tr.more{display:none}
 #browserTable.all tr.more{display:table-row}
+.shade{animation:tuFade .28s cubic-bezier(.2,.8,.2,1)}
+.win{animation:tuRise .3s cubic-bezier(.2,.8,.2,1)}
+@keyframes tuFade{from{opacity:0}to{opacity:1}}
+@keyframes tuRise{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
+.win.sharewin{width:min(540px,94vw)}
+.shead{display:flex;gap:14px;align-items:center}
+.face{flex:none;width:76px;height:76px;border-radius:50%;object-fit:cover;border:2px solid #14D9C4;
+box-shadow:0 0 0 3px #181c23,0 0 0 5px rgba(61,255,122,.55)}
+.face.none{display:flex;align-items:center;justify-content:center;background:#11141a;color:#14D9C4;font-weight:800;
+font-family:"Roboto Condensed",Inter,sans-serif;letter-spacing:.04em}
+.scols{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:12px;margin:12px 0 10px}
+.scols .sub{margin-top:0}
+.never{background:rgba(61,255,122,.07);border:1px solid rgba(61,255,122,.4);border-radius:10px;padding:9px 11px}
+.never .sub{color:#3DFF7A}
+.slist{margin:4px 0 0}
+.slist li{border:none;padding:3px 0;display:flex;gap:7px;align-items:flex-start}
+.slist svg{flex:none;display:inline-block;width:14px;height:14px;margin-top:3px;color:#14D9C4}
+.win{max-height:92vh;overflow:auto}
+.never .slist li{font-weight:700;color:#e9edf2}
+.never .slist svg{color:#3DFF7A}
+.sharerow{display:flex;gap:14px;align-items:center;justify-content:space-between}
+.sw{flex:none;width:44px;height:24px;border-radius:12px;border:1px solid #2a303a;background:#11141a;padding:0;
+cursor:pointer;position:relative;transition:background .2s cubic-bezier(.2,.8,.2,1),border-color .2s}
+.sw i{position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#8c95a3;
+transition:transform .2s cubic-bezier(.2,.8,.2,1),background .2s}
+.sw.on{background:#14D9C4;border-color:#14D9C4}
+.sw.on i{transform:translateX(20px);background:#06211e}
+@media (max-width:460px){.scols{grid-template-columns:minmax(0,1fr)}}
+@media (prefers-reduced-motion:reduce){.shade,.win{animation:none}.sw,.sw i{transition:none}}
+.aka{text-transform:none}

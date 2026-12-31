@@ -37,6 +37,8 @@ GNU General Public License for more details.
     if (k.key) keptCards[k.key] = true;
   });
   var speed = TU.speedUp > 0 ? { down: TU.speedDown, up: TU.speedUp } : null;
+  /* Sharing results with akaDAD. Only there when this build has somewhere to send them. */
+  var share = TU.share && /^https:\/\//.test(TU.share.url || '') ? TU.share : null;
   var sortKey = 'ms';
   var sortDown = true;
   var showAllScenes = false;
@@ -251,20 +253,25 @@ GNU General Public License for more details.
       byId('liveBtn').disabled = true;
     }
     byId('offlineBtn').addEventListener('click', function () {
-      if (this.disabled) return;
-      this.disabled = true;
-      send('offline', byId('per').value);
+      var button = this;
+      if (button.disabled) return;
+      askShare(function () {
+        button.disabled = true;
+        send('offline', byId('per').value);
+      });
     });
     byId('speedBtn').addEventListener('click', speedWindow);
-    byId('liveBtn').addEventListener('click', liveWindow);
+    byId('liveBtn').addEventListener('click', function () {
+      askShare(liveWindow);
+    });
   }
 
   /* ---------------------------------------------------------------- */
   /* Small windows                                                     */
 
-  function openWindow(inner) {
+  function openWindow(inner, kind) {
     var box = byId('tu-modal');
-    box.innerHTML = '<div class="shade"><div class="win">' + inner + '</div></div>';
+    box.innerHTML = '<div class="shade"><div class="win' + (kind ? ' ' + kind : '') + '">' + inner + '</div></div>';
     box.querySelector('.shade').addEventListener('click', function (ev) {
       if (ev.target === this) closeWindow();
     });
@@ -273,7 +280,110 @@ GNU General Public License for more details.
   }
 
   function closeWindow() {
-    byId('tu-modal').innerHTML = '';
+    var box = byId('tu-modal');
+    var shade = box.querySelector('.shade');
+    if (!shade || !shade.animate || calm) {
+      box.innerHTML = '';
+      return;
+    }
+    shade.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 140, easing: 'cubic-bezier(.2,.8,.2,1)' })
+      .onfinish = function () {
+        if (shade.parentNode === box) box.innerHTML = '';
+      };
+  }
+
+  /* Before the first test: ask once whether to share results with akaDAD.
+   * Either answer carries on to the test that was asked for. */
+  function askShare(next) {
+    if (!share || share.asked) {
+      next();
+      return;
+    }
+    var tick = '<svg viewBox="0 0 16 16" width="14" height="14"><path d="M3 8.5l3.2 3.2L13 4.8" fill="none" ' +
+      'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    var lock = '<svg viewBox="0 0 16 16" width="14" height="14"><path d="M4.5 7V5a3.5 3.5 0 017 0v2" fill="none" ' +
+      'stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><rect x="3" y="7" width="10" height="7" ' +
+      'rx="1.8" fill="currentColor"/></svg>';
+    var face = share.pic
+      ? '<img class="face" src="' + esc(share.pic) + '" alt="akaDAD">'
+      : '<div class="face none">DAD</div>';
+    openWindow('<div class="shead">' + face + '<div><div class="wtitle">Share your results with Dad?</div>' +
+      '<div class="advice">Hey, it\'s akaDAD. I made Tune-Up, and I want its suggestions to keep getting better. ' +
+      'Share your test results with me and I can see what really helps on setups like yours.</div></div></div>' +
+      '<div class="scols"><div><div class="sub">What I get</div><ul class="slist">' +
+      '<li>' + tick + 'Your test numbers</li>' +
+      '<li>' + tick + 'Your PC parts: processor, graphics card, memory</li>' +
+      '<li>' + tick + 'Your OBS video settings</li>' +
+      '<li>' + tick + 'Scene and source names</li>' +
+      '<li>' + tick + 'What you changed between tests</li></ul></div>' +
+      '<div class="never"><div class="sub">What I never get</div><ul class="slist">' +
+      '<li>' + lock + 'No web addresses</li>' +
+      '<li>' + lock + 'No stream keys</li>' +
+      '<li>' + lock + 'No account names</li></ul></div></div>' +
+      '<div class="advice">Your results go to a private folder of mine. I look at the big picture across ' +
+      'everyone\'s tests, not at any one streamer.</div>' +
+      '<div class="where">Saying yes shares every test from now on. You can turn it off any time in Settings, ' +
+      'the gear at the top right.</div>' +
+      '<div class="wbtns"><button id="shareNo" class="plain">No thanks</button>' +
+      '<button id="shareYes" class="go">Share with Dad</button></div>', 'sharewin');
+    function answer(yes) {
+      share.asked = true;
+      share.on = yes;
+      send('share', yes ? '1' : '0');
+      closeWindow();
+      drawSettings();
+      /* A moment for the answer to be saved before the next message goes. */
+      setTimeout(next, 300);
+    }
+    byId('shareYes').addEventListener('click', function () { answer(true); });
+    byId('shareNo').addEventListener('click', function () { answer(false); });
+  }
+
+  /* A copy of a value with any web address taken out, so none can be sent
+   * even when one was typed into a scene or source name. */
+  function scrub(value) {
+    if (typeof value === 'string') return value.replace(/(?:https?:\/\/|www\.)\S+/gi, '[web address]');
+    if (Array.isArray(value)) return value.map(scrub);
+    if (value && typeof value === 'object') {
+      var out = {};
+      Object.keys(value).forEach(function (k) { out[k] = scrub(value[k]); });
+      return out;
+    }
+    return value;
+  }
+
+  function sharedResult(run) {
+    var at = runs.indexOf(run);
+    var before = at > 0 ? runs[at - 1] : null;
+    return scrub({
+      format: 1,
+      tuneup: TU.version,
+      id: share.id,
+      pc: TU.pc || {},
+      speed: speed,
+      changes: before ? changesBetween(before.snap, run.snap) : [],
+      run: run
+    });
+  }
+
+  /* Sends runs that were made while sharing was on and haven't gone yet. */
+  function sendShared() {
+    if (!share || !share.on || !share.id || !inObs || !window.fetch) return;
+    var waiting = runs.filter(function (run) { return run.share && !run.sent; });
+    (function nextRun() {
+      var run = waiting.shift();
+      if (!run || !share.on) return;
+      window.fetch(share.url, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(sharedResult(run))
+      }).then(function () {
+        run.sent = true;
+        send('sent', String(run.n));
+        setTimeout(nextRun, 400);
+      }).catch(function () { /* Tried again the next time Tune-Up opens. */ });
+    })();
   }
 
   function speedWindow() {
@@ -849,6 +959,14 @@ GNU General Public License for more details.
     h += '<div class="sub">Speed test (you entered)</div><table class="chg"><tr><td>Download and upload</td><td class="r">' +
       (speed ? fix(speed.down, 0) + ' down \u00b7 ' + fix(speed.up, 0) + ' up' : 'Not entered') + '</td></tr></table>';
 
+    if (share) {
+      h += '<div class="sub">Share results with <span class="aka">aka</span>DAD</div><div class="sharerow"><div class="advice">' +
+        'Sends each test\'s results to akaDAD to make Tune-Up\'s suggestions more accurate. No web addresses, ' +
+        'no stream keys, no account names.</div><button id="shareSw" class="sw' + (share.on ? ' on' : '') +
+        '" role="switch" aria-checked="' + (share.on ? 'true' : 'false') + '" aria-label="Share results with akaDAD">' +
+        '<i></i></button></div>';
+    }
+
     h += '<div class="sub">Kept as is</div>';
     var keptList = TU.kept || [];
     if (!keptList.length)
@@ -875,6 +993,14 @@ GNU General Public License for more details.
     }
     h += '</div>';
     box.innerHTML = h;
+    var sw = byId('shareSw');
+    if (sw) sw.addEventListener('click', function () {
+      share.on = !share.on;
+      share.asked = true;
+      sw.classList.toggle('on', share.on);
+      sw.setAttribute('aria-checked', share.on ? 'true' : 'false');
+      send('share', share.on ? '1' : '0');
+    });
   }
 
   /* ---------------------------------------------------------------- */
@@ -978,4 +1104,5 @@ GNU General Public License for more details.
   });
 
   drawAll();
+  sendShared();
 })();

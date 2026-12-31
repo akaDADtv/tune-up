@@ -54,6 +54,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <cstring>
 #include <ctime>
 #include <cwchar>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -87,7 +89,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-static const char *DISPLAY_VERSION = "beta 00.06.00";
+static const char *DISPLAY_VERSION = "beta 00.07.00";
 
 /* ------------------------------------------------------------------ */
 /* Data collected by the scan                                          */
@@ -1127,6 +1129,25 @@ static int testSeconds = 30;
 static double speedDown = 0.0;
 static double speedUp = 0.0;
 
+/* Sharing results with akaDAD. Nothing is sent unless the streamer says yes
+ * in the window shown before their first test. The address results go to is
+ * set when the plug-in is built and is not in the source. Without it, the
+ * sharing parts never show. Saved in settings.json. */
+#ifndef TUNEUP_RESULTS_URL
+#define TUNEUP_RESULTS_URL ""
+#endif
+static bool shareAsked = false;
+static bool shareOn = false;
+/* A random id made when sharing is turned on, so runs from the same PC can
+ * be told apart from another PC's. It is not tied to any account. */
+static std::string shareId;
+
+static std::string resultsUrl()
+{
+	const std::string url = TUNEUP_RESULTS_URL;
+	return url.rfind("https://script.google.com/", 0) == 0 ? url : std::string();
+}
+
 /* Seconds to wait after switching to a scene before measuring it, so the
  * transition and sources that are just starting don't count. */
 static const int SETTLE_SECONDS = 3;
@@ -1178,6 +1199,41 @@ static std::string readModuleFile(const char *name)
 	}
 	bfree(path);
 	return out;
+}
+
+/* akaDAD's picture for the sharing window, as text the page can show. Empty
+ * when the picture isn't in the data folder. */
+static std::string readPicture()
+{
+	static const char *names[] = {"akadad.png", "akadad.jpg"};
+	static const char *kinds[] = {"image/png", "image/jpeg"};
+	static const char *digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	for (size_t n = 0; n < 2; n++) {
+		char *path = obs_module_file(names[n]);
+		if (!path)
+			continue;
+		std::ifstream file(path, std::ios::binary);
+		bfree(path);
+		if (!file)
+			continue;
+		const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+		if (bytes.empty() || bytes.size() > 600000)
+			continue;
+		std::string out = std::string("data:") + kinds[n] + ";base64,";
+		out.reserve(out.size() + bytes.size() * 4 / 3 + 4);
+		for (size_t i = 0; i < bytes.size(); i += 3) {
+			const unsigned a = (unsigned char)bytes[i];
+			const unsigned b = i + 1 < bytes.size() ? (unsigned char)bytes[i + 1] : 0;
+			const unsigned c = i + 2 < bytes.size() ? (unsigned char)bytes[i + 2] : 0;
+			const unsigned v = (a << 16) | (b << 8) | c;
+			out += digits[(v >> 18) & 63];
+			out += digits[(v >> 12) & 63];
+			out += i + 1 < bytes.size() ? digits[(v >> 6) & 63] : '=';
+			out += i + 2 < bytes.size() ? digits[v & 63] : '=';
+		}
+		return out;
+	}
+	return "";
 }
 
 static std::string buildReport(const ScanData &data, const std::vector<Group> &groups, const obs_video_info &ovi,
@@ -1673,6 +1729,9 @@ static void loadState()
 				testSeconds = seconds;
 			speedDown = obs_data_get_double(data, "speed_down");
 			speedUp = obs_data_get_double(data, "speed_up");
+			shareAsked = obs_data_get_bool(data, "share_asked");
+			shareOn = obs_data_get_bool(data, "share_on");
+			shareId = obs_data_get_string(data, "share_id");
 			obs_data_release(data);
 		}
 		bfree(file);
@@ -1710,6 +1769,9 @@ static void saveSettings()
 	obs_data_set_int(data, "test_seconds", testSeconds);
 	obs_data_set_double(data, "speed_down", speedDown);
 	obs_data_set_double(data, "speed_up", speedUp);
+	obs_data_set_bool(data, "share_asked", shareAsked);
+	obs_data_set_bool(data, "share_on", shareOn);
+	obs_data_set_string(data, "share_id", shareId.c_str());
 	saveJson(data, "settings.json");
 	obs_data_release(data);
 }
@@ -1842,6 +1904,8 @@ static void saveRun(const TestResult &t, obs_data_t *snapshot)
 	obs_data_set_double(run, "ramTotal", (double)os_get_sys_total_size());
 	obs_data_set_double(run, "vramTotal", readHardware().vramBytes);
 	obs_data_set_bool(run, "browsersMeasured", t.browsersMeasured);
+	/* Only runs made while sharing is on are ever sent. */
+	obs_data_set_bool(run, "share", shareOn && !resultsUrl().empty());
 	obs_data_array_t *browsers = obs_data_array_create();
 	for (const BrowserCost &b : t.browsers) {
 		obs_data_t *item = obs_data_create();
@@ -1996,6 +2060,19 @@ static std::string buildPageData(const ScanData &data)
 	obs_data_set_int(page, "testSeconds", testSeconds);
 	obs_data_set_double(page, "speedDown", speedDown);
 	obs_data_set_double(page, "speedUp", speedUp);
+
+	/* Sharing results. Left out when this build has nowhere to send them. */
+	const std::string url = resultsUrl();
+	if (!url.empty()) {
+		obs_data_t *share = obs_data_create();
+		obs_data_set_string(share, "url", url.c_str());
+		obs_data_set_bool(share, "asked", shareAsked);
+		obs_data_set_bool(share, "on", shareOn);
+		obs_data_set_string(share, "id", shareId.c_str());
+		obs_data_set_string(share, "pic", readPicture().c_str());
+		obs_data_set_obj(page, "share", share);
+		obs_data_release(share);
+	}
 
 	/* The one-at-a-time pass only works where Tune-Up can read the
 	 * browser helper programs. */
@@ -3061,6 +3138,34 @@ static void onPageMessage(const QString &title)
 				saveSettings();
 			}
 		}
+		return;
+	}
+	if (command == "share") {
+		/* The streamer's answer in the sharing window, or the switch in
+		 * Settings. The page has already updated itself. */
+		shareAsked = true;
+		shareOn = ids[0] == "1" && !resultsUrl().empty();
+		if (shareOn && shareId.empty()) {
+			char *id = os_generate_uuid();
+			if (id) {
+				shareId = id;
+				bfree(id);
+			}
+		}
+		saveSettings();
+		return;
+	}
+	if (command == "sent") {
+		/* The page sent a run, so it isn't sent again. */
+		const long long number = ids[0].toLongLong();
+		const size_t count = savedRuns ? obs_data_array_count(savedRuns) : 0;
+		for (size_t i = 0; i < count; i++) {
+			obs_data_t *run = obs_data_array_item(savedRuns, i);
+			if (obs_data_get_int(run, "n") == number)
+				obs_data_set_bool(run, "sent", true);
+			obs_data_release(run);
+		}
+		saveRuns();
 		return;
 	}
 	if (command == "openspeed") {

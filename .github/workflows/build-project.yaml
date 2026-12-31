@@ -253,6 +253,8 @@ jobs:
     name: Build for Windows 🪟
     runs-on: windows-2022
     needs: check-event
+    env:
+      TUNEUP_RESULTS_URL: ${{ secrets.TUNEUP_RESULTS_URL }}
     defaults:
       run:
         shell: pwsh
