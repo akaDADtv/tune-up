@@ -72,12 +72,13 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <psapi.h>
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "advapi32.lib")
 #endif
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-static const char *DISPLAY_VERSION = "beta 00.03.01";
+static const char *DISPLAY_VERSION = "beta 00.04.00";
 
 /* ------------------------------------------------------------------ */
 /* Data collected by the scan                                          */
@@ -464,6 +465,10 @@ static const GroupDef GROUP_DEFS[] = {
 	 "Each filter runs on every frame. Remove or disable any you don't need."},
 	{"slideshow", 12, "low", "1 image slide show", "%zu image slide shows",
 	 "Slide shows hold their images in memory. Trim the list or use smaller images."},
+	{"uptime", 13, "low", "This PC hasn't had a fresh start in a while",
+	 "This PC hasn't had a fresh start in a while",
+	 "The longer Windows runs, the more leftovers build up in memory and in drivers. Before a stream, use "
+	 "Restart from the Start menu. Restart always gives a fresh start; Shut down may not."},
 	{"unused", 13, "low", "1 source is unknown", "%zu sources are unknown",
 	 "Tune-Up couldn't find these in any scene. They may be used by a plug-in, another canvas or another "
 	 "source, so check before removing anything."},
@@ -537,6 +542,31 @@ static std::string targetLabel(const SourceInfo &s)
 	return t;
 }
 
+/* How long since Windows last started fresh, in seconds, and whether Fast
+ * Startup is on. With Fast Startup, Shut down saves Windows to disk and
+ * loads it back, so the time keeps counting; only Restart resets it.
+ * Returns false where this can't be read. */
+static bool readUptime(uint64_t &seconds, bool &fastStartup)
+{
+#ifdef _WIN32
+	seconds = GetTickCount64() / 1000;
+	fastStartup = false;
+	DWORD value = 0;
+	DWORD size = sizeof(value);
+	if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power",
+			 L"HiberbootEnabled", RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS)
+		fastStartup = value != 0;
+	return true;
+#else
+	seconds = 0;
+	fastStartup = false;
+	return false;
+#endif
+}
+
+/* A PC that has run this long without a fresh start gets a card. */
+static const uint64_t UPTIME_FLAG_SECONDS = 3 * 24 * 60 * 60;
+
 static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &ovi, bool haveVideo)
 {
 	std::map<std::string, Group> found;
@@ -555,6 +585,19 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 				 ? ". The downscale filter is Lanczos, the most expensive one; Bicubic is cheaper"
 				 : "");
 		add("video_scale", "OBS video settings", buf, "");
+	}
+
+	uint64_t uptime = 0;
+	bool fastStartup = false;
+	if (readUptime(uptime, fastStartup) && uptime >= UPTIME_FLAG_SECONDS) {
+		const unsigned long long days = uptime / 86400;
+		const unsigned long long hours = (uptime % 86400) / 3600;
+		snprintf(buf, sizeof(buf), "Running for %llu days, %llu %s%s", days, hours,
+			 hours == 1 ? "hour" : "hours",
+			 fastStartup ? ". Fast Startup is turned on in Windows, so shutting down each night does not "
+				       "reset this. Only Restart does"
+				     : "");
+		add("uptime", "Windows", buf, "");
 	}
 
 	/* Separate sources of the same type pointing at the same thing. */
