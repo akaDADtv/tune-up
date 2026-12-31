@@ -19,6 +19,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 #include <util/platform.h>
+#include <util/config-file.h>
 
 /* Per-source draw times come from OBS's source profiler, which older OBS
  * versions don't have. Without it the test runs but skips those. */
@@ -71,17 +72,22 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <shlwapi.h>
 #include <tlhelp32.h>
 #include <powrprof.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <dxgi.h>
 #include <psapi.h>
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "powrprof.lib")
+#pragma comment(lib, "pdh.lib")
+#pragma comment(lib, "dxgi.lib")
 #endif
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-static const char *DISPLAY_VERSION = "beta 00.05.01";
+static const char *DISPLAY_VERSION = "beta 00.06.00";
 
 /* ------------------------------------------------------------------ */
 /* Data collected by the scan                                          */
@@ -412,6 +418,29 @@ static std::set<std::string> hiddenUuids;
 /* Whole cards the streamer chose to hide, by the card's key. */
 static std::set<std::string> hiddenCards;
 
+/* Sources and whole cards the streamer has marked "Keep as is": things they
+ * won't change. They are left out of the suggestions, still count in the
+ * test results, and are listed in Settings. Saved with the hidden lists. */
+static std::set<std::string> keptUuids;
+static std::set<std::string> keptCards;
+
+/* True when every source in a comma-separated list of ids is kept. */
+static bool allKept(const std::string &uuids)
+{
+	if (uuids.empty())
+		return false;
+	size_t start = 0;
+	while (start <= uuids.size()) {
+		size_t end = uuids.find(',', start);
+		if (end == std::string::npos)
+			end = uuids.size();
+		if (end > start && keptUuids.count(uuids.substr(start, end - start)) == 0)
+			return false;
+		start = end + 1;
+	}
+	return true;
+}
+
 static bool isHidden(const SourceInfo &s)
 {
 	return !s.uuid.empty() && hiddenUuids.count(s.uuid) > 0;
@@ -428,6 +457,9 @@ struct GroupDef {
 
 /* Listed in the order they appear in the report. */
 static const GroupDef GROUP_DEFS[] = {
+	{"hw_encoder", 0, "low", "OBS is encoding the stream with the CPU", "OBS is encoding the stream with the CPU",
+	 "This PC's graphics card has its own video encoder. Choosing it in OBS Settings > Output (NVENC, AMF or "
+	 "QuickSync) takes the encoding work off the CPU."},
 	{"video_scale", 0, "high", "Canvas and output are different sizes", "Canvas and output are different sizes",
 	 "Every frame is rescaled on the GPU. If you don't need the larger canvas, set Base and Output to the same "
 	 "resolution in Settings > Video."},
@@ -567,6 +599,80 @@ static std::string targetLabel(const SourceInfo &s)
 	if (end != std::string::npos)
 		t = t.substr(0, end);
 	return t;
+}
+
+/* What this PC is made of. Used to suggest how OBS should be set up, and
+ * shown in Settings. Tune-Up never suggests changing the hardware. */
+struct Hardware {
+	bool known = false;
+	std::string cpu;
+	int cores = 0;
+	int threads = 0;
+	double ramBytes = 0.0;
+	std::string gpu;
+	double vramBytes = 0.0;
+};
+
+static const Hardware &readHardware()
+{
+	static Hardware h;
+	if (h.known)
+		return h;
+	h.cores = os_get_physical_cores();
+	h.threads = os_get_logical_cores();
+	h.ramBytes = (double)os_get_sys_total_size();
+#ifdef _WIN32
+	wchar_t name[256] = {};
+	DWORD size = sizeof(name) - sizeof(wchar_t);
+	if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+			 L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, name, &size) == ERROR_SUCCESS) {
+		char *utf8 = nullptr;
+		os_wcs_to_utf8_ptr(name, 0, &utf8);
+		if (utf8) {
+			h.cpu = utf8;
+			bfree(utf8);
+		}
+	}
+
+	/* The graphics card with the most memory of its own. */
+	IDXGIFactory1 *factory = nullptr;
+	if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void **)&factory)) && factory) {
+		IDXGIAdapter1 *adapter = nullptr;
+		for (UINT i = 0; i < 16 && factory->EnumAdapters1(i, &adapter) == S_OK; i++) {
+			DXGI_ADAPTER_DESC1 desc = {};
+			if (adapter && SUCCEEDED(adapter->GetDesc1(&desc)) &&
+			    (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 &&
+			    (h.gpu.empty() || (double)desc.DedicatedVideoMemory > h.vramBytes)) {
+				char *utf8 = nullptr;
+				os_wcs_to_utf8_ptr(desc.Description, 0, &utf8);
+				if (utf8) {
+					h.gpu = utf8;
+					bfree(utf8);
+				}
+				h.vramBytes = (double)desc.DedicatedVideoMemory;
+			}
+			if (adapter)
+				adapter->Release();
+			adapter = nullptr;
+		}
+		factory->Release();
+	}
+#endif
+	while (!h.cpu.empty() && h.cpu.back() == ' ')
+		h.cpu.pop_back();
+	h.known = true;
+	return h;
+}
+
+/* The encoder OBS is set to stream with, from the current profile. */
+static std::string streamEncoderName()
+{
+	config_t *config = obs_frontend_get_profile_config();
+	if (!config)
+		return "";
+	const std::string mode = safe(config_get_string(config, "Output", "Mode"));
+	return mode == "Advanced" ? safe(config_get_string(config, "AdvOut", "Encoder"))
+				  : safe(config_get_string(config, "SimpleOutput", "StreamEncoder"));
 }
 
 /* The Windows settings Tune-Up looks at. Each one is only reported when it
@@ -742,6 +848,9 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 	std::map<std::string, Group> found;
 	auto add = [&found](const char *key, const std::string &name, const std::string &detail,
 			    const std::string &uuids) {
+		/* Kept as is: the streamer won't change it, so don't suggest it. */
+		if (keptCards.count(key) > 0 || allKept(uuids))
+			return;
 		found[key].items.push_back({name, uuids, detail});
 	};
 
@@ -756,6 +865,17 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 				 : "");
 		add("video_scale", "OBS video settings", buf, "");
 	}
+
+	/* Software encoding on a PC whose graphics card can do it instead. */
+	const Hardware &pc = readHardware();
+	const std::string encoder = lower(streamEncoderName());
+	const std::string card = lower(pc.gpu);
+	const bool cardEncodes = card.find("nvidia") != std::string::npos ||
+				 card.find("geforce") != std::string::npos ||
+				 card.find("radeon") != std::string::npos || card.find("amd") != std::string::npos ||
+				 card.find("intel") != std::string::npos;
+	if (encoder.find("x264") != std::string::npos && cardEncodes)
+		add("hw_encoder", "OBS output settings", "Encoder: x264. Graphics card: " + pc.gpu, "");
 
 	const WindowsState win = readWindowsState();
 	if (win.known) {
@@ -957,6 +1077,11 @@ struct SceneResult {
 	double browserMemory = 0.0;
 	double fps = 0.0;
 	double frameMs = 0.0;
+	double gpu = 0.0; /* graphics card, percent */
+	double gpuPeak = 0.0;
+	double gpuEncode = 0.0; /* the card's video encoder, percent */
+	double vramUsed = 0.0;  /* bytes of graphics memory in use */
+	bool haveGpu = false;
 	bool havePc = false;      /* PC-wide CPU could be read */
 	bool haveBrowser = false; /* browser helper programs could be read */
 	uint32_t frames = 0;
@@ -970,7 +1095,17 @@ struct SceneResult {
 	std::map<std::string, SourceCost> sources; /* by source id */
 };
 
+/* What one browser source costs on its own, from the one-at-a-time pass. */
+struct BrowserCost {
+	std::string name;
+	std::string uuids;   /* every source that loads this same page */
+	double cpu = 0.0;    /* percent of the whole CPU */
+	double memory = 0.0; /* bytes */
+};
+
 struct TestResult {
+	std::vector<BrowserCost> browsers;
+	bool browsersMeasured = false;
 	bool valid = false;
 	bool stopped = false;
 	bool live = false;
@@ -1150,8 +1285,9 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 		h += "<div class=\"card group " + sev + "\" data-key=\"" + html(g.def->key) + "\" data-one=\"" +
 		     html(g.def->one) + "\" data-many=\"" + html(g.def->many) +
 		     "\"><div class=\"row\"><div class=\"title\">" + html(title) +
-		     "</div><div class=\"right\"><button class=\"hidecard\">Hide</button><div class=\"tag t-" + sev +
-		     "\">" + (sev == "info" ? "FYI" : html(sev)) + "</div></div></div>";
+		     "</div><div class=\"right\"><button class=\"keepcard\" title=\"I won't change this. Leave it out "
+		     "of the suggestions.\">Keep</button><button class=\"hidecard\">Hide</button><div class=\"tag t-" +
+		     sev + "\">" + (sev == "info" ? "FYI" : html(sev)) + "</div></div></div>";
 		h += "<div class=\"advice\">" + html(g.def->advice) + "</div>";
 
 		std::string list = "<ul>";
@@ -1159,8 +1295,9 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 			list += "<li data-uuids=\"" + html(item.uuids) + "\" data-name=\"" + html(item.name) +
 				"\" data-scenes=\"" + html(scenesFor(item.uuids)) + "\">";
 			if (!item.uuids.empty())
-				list += "<button class=\"hide\">Hide</button><a class=\"src\">" + html(item.name) +
-					"</a>";
+				list += "<button class=\"hide\">Hide</button><button class=\"keep\" title=\"I won't "
+					"change this. Leave it out of the suggestions.\">Keep</button><a class=\"src\">" +
+					html(item.name) + "</a>";
 			else
 				list += html(item.name);
 			if (!item.detail.empty())
@@ -1417,6 +1554,8 @@ static void loadHidden()
 {
 	hiddenUuids.clear();
 	hiddenCards.clear();
+	keptUuids.clear();
+	keptCards.clear();
 	char *file = obs_module_config_path("hidden.json");
 	if (!file)
 		return;
@@ -1435,6 +1574,21 @@ static void loadHidden()
 	}
 	if (cards)
 		obs_data_array_release(cards);
+
+	obs_data_array_t *kept = obs_data_get_array(data, "kept");
+	const size_t keptCount = kept ? obs_data_array_count(kept) : 0;
+	for (size_t i = 0; i < keptCount; i++) {
+		obs_data_t *item = obs_data_array_item(kept, i);
+		const char *uuid = obs_data_get_string(item, "uuid");
+		const char *key = obs_data_get_string(item, "key");
+		if (uuid && *uuid)
+			keptUuids.insert(uuid);
+		if (key && *key)
+			keptCards.insert(key);
+		obs_data_release(item);
+	}
+	if (kept)
+		obs_data_array_release(kept);
 
 	obs_data_array_t *list = obs_data_get_array(data, "hidden");
 	const size_t count = list ? obs_data_array_count(list) : 0;
@@ -1480,6 +1634,23 @@ static void saveHidden()
 	}
 	obs_data_set_array(data, "cards", cards);
 	obs_data_array_release(cards);
+
+	/* Kept sources and kept cards share one list. */
+	obs_data_array_t *kept = obs_data_array_create();
+	for (const std::string &uuid : keptUuids) {
+		obs_data_t *item = obs_data_create();
+		obs_data_set_string(item, "uuid", uuid.c_str());
+		obs_data_array_push_back(kept, item);
+		obs_data_release(item);
+	}
+	for (const std::string &key : keptCards) {
+		obs_data_t *item = obs_data_create();
+		obs_data_set_string(item, "key", key.c_str());
+		obs_data_array_push_back(kept, item);
+		obs_data_release(item);
+	}
+	obs_data_set_array(data, "kept", kept);
+	obs_data_array_release(kept);
 	if (!obs_data_save_json_safe(data, file, "tmp", "bak"))
 		obs_log(LOG_ERROR, "could not save the hidden sources list to %s", file);
 	obs_data_array_release(list);
@@ -1669,6 +1840,20 @@ static void saveRun(const TestResult &t, obs_data_t *snapshot)
 	obs_data_set_int(run, "skippedEmpty", (long long)t.skippedEmpty);
 	obs_data_set_double(run, "fps", t.targetFps);
 	obs_data_set_double(run, "ramTotal", (double)os_get_sys_total_size());
+	obs_data_set_double(run, "vramTotal", readHardware().vramBytes);
+	obs_data_set_bool(run, "browsersMeasured", t.browsersMeasured);
+	obs_data_array_t *browsers = obs_data_array_create();
+	for (const BrowserCost &b : t.browsers) {
+		obs_data_t *item = obs_data_create();
+		obs_data_set_string(item, "name", b.name.c_str());
+		obs_data_set_string(item, "ids", b.uuids.c_str());
+		obs_data_set_double(item, "cpu", b.cpu);
+		obs_data_set_double(item, "mem", b.memory);
+		obs_data_array_push_back(browsers, item);
+		obs_data_release(item);
+	}
+	obs_data_set_array(run, "browsers", browsers);
+	obs_data_array_release(browsers);
 	if (snapshot)
 		obs_data_set_obj(run, "snap", snapshot);
 
@@ -1688,6 +1873,13 @@ static void saveRun(const TestResult &t, obs_data_t *snapshot)
 		obs_data_set_double(scene, "obsMem", s.obsMemory);
 		obs_data_set_double(scene, "brMem", s.browserMemory);
 		obs_data_set_double(scene, "fps", s.fps);
+		obs_data_set_bool(scene, "haveGpu", s.haveGpu);
+		if (s.haveGpu) {
+			obs_data_set_double(scene, "gpu", s.gpu);
+			obs_data_set_double(scene, "gpuPeak", s.gpuPeak);
+			obs_data_set_double(scene, "gpuEnc", s.gpuEncode);
+			obs_data_set_double(scene, "vram", s.vramUsed);
+		}
 		obs_data_set_bool(scene, "havePc", s.havePc);
 		obs_data_set_bool(scene, "haveBr", s.haveBrowser);
 		if (t.live) {
@@ -1726,6 +1918,73 @@ static void saveRun(const TestResult &t, obs_data_t *snapshot)
 	saveRuns();
 }
 
+/* One page to load on its own in the one-at-a-time pass. Browser sources
+ * that load the same page at the same size are measured once. */
+struct BrowserJob {
+	std::string name;
+	std::string uuids;
+	obs_data_t *settings = nullptr; /* holds a reference */
+};
+
+/* Seconds spent on each page: a baseline, time to load, then measuring. */
+static const int BROWSER_BASE_SECONDS = 2;
+static const int BROWSER_LOAD_SECONDS = 4;
+static const int BROWSER_MEASURE_SECONDS = 4;
+static const int BROWSER_JOB_SECONDS = BROWSER_BASE_SECONDS + BROWSER_LOAD_SECONDS + BROWSER_MEASURE_SECONDS;
+
+#ifdef _WIN32
+static const bool CAN_MEASURE_BROWSERS = true;
+#else
+static const bool CAN_MEASURE_BROWSERS = false;
+#endif
+
+static std::vector<BrowserJob> collectBrowserJobs(const ScanData &data)
+{
+	std::vector<BrowserJob> jobs;
+	std::map<std::string, size_t> seen;
+	for (obs_source_t *key : data.order) {
+		const SourceInfo &s = data.sources.at(key);
+		if (s.id != "browser_source" || s.uuid.empty() || isHidden(s))
+			continue;
+		obs_source_t *source = obs_get_source_by_uuid(s.uuid.c_str());
+		if (!source)
+			continue;
+		obs_data_t *settings = obs_source_get_settings(source);
+		obs_source_release(source);
+		if (!settings)
+			continue;
+		const bool local = obs_data_get_bool(settings, "is_local_file");
+		const std::string same = std::string(local ? "file|" : "url|") +
+					 safe(obs_data_get_string(settings, local ? "local_file" : "url")) + "|" +
+					 std::to_string(obs_data_get_int(settings, "width")) + "x" +
+					 std::to_string(obs_data_get_int(settings, "height")) + "|" +
+					 std::to_string(obs_data_get_int(settings, "fps")) + "|" +
+					 safe(obs_data_get_string(settings, "css"));
+		const auto hit = seen.find(same);
+		if (hit != seen.end()) {
+			jobs[hit->second].uuids += "," + s.uuid;
+			obs_data_release(settings);
+			continue;
+		}
+		seen[same] = jobs.size();
+		BrowserJob job;
+		job.name = s.name;
+		job.uuids = s.uuid;
+		job.settings = settings;
+		jobs.push_back(job);
+	}
+	return jobs;
+}
+
+static void releaseBrowserJobs(std::vector<BrowserJob> &jobs)
+{
+	for (BrowserJob &job : jobs) {
+		if (job.settings)
+			obs_data_release(job.settings);
+	}
+	jobs.clear();
+}
+
 /* Everything report.js needs, as JSON. */
 static std::string buildPageData(const ScanData &data)
 {
@@ -1737,6 +1996,61 @@ static std::string buildPageData(const ScanData &data)
 	obs_data_set_int(page, "testSeconds", testSeconds);
 	obs_data_set_double(page, "speedDown", speedDown);
 	obs_data_set_double(page, "speedUp", speedUp);
+
+	/* The one-at-a-time pass only works where Tune-Up can read the
+	 * browser helper programs. */
+	std::vector<BrowserJob> jobs = collectBrowserJobs(data);
+	obs_data_set_int(page, "browserJobs", CAN_MEASURE_BROWSERS ? (long long)jobs.size() : 0);
+	releaseBrowserJobs(jobs);
+	obs_data_set_int(page, "browserJobSeconds", BROWSER_JOB_SECONDS);
+
+	const Hardware &pc = readHardware();
+	obs_data_t *pcData = obs_data_create();
+	obs_data_set_string(pcData, "cpu", pc.cpu.c_str());
+	obs_data_set_int(pcData, "cores", pc.cores);
+	obs_data_set_int(pcData, "threads", pc.threads);
+	obs_data_set_double(pcData, "ram", pc.ramBytes);
+	obs_data_set_string(pcData, "gpu", pc.gpu.c_str());
+	obs_data_set_double(pcData, "vram", pc.vramBytes);
+	obs_data_set_string(pcData, "encoder", streamEncoderName().c_str());
+	obs_data_set_obj(page, "pc", pcData);
+	obs_data_release(pcData);
+
+	/* Kept as is: sources by name, cards by their title. */
+	obs_data_array_t *keptList = obs_data_array_create();
+	for (const std::string &uuid : keptUuids) {
+		obs_data_t *item = obs_data_create();
+		obs_data_set_string(item, "id", uuid.c_str());
+		std::string name = "A source that is no longer in OBS";
+		for (obs_source_t *key : data.order) {
+			if (data.sources.at(key).uuid == uuid) {
+				name = data.sources.at(key).name;
+				break;
+			}
+		}
+		obs_data_set_string(item, "name", name.c_str());
+		obs_data_array_push_back(keptList, item);
+		obs_data_release(item);
+	}
+	for (const std::string &key : keptCards) {
+		obs_data_t *item = obs_data_create();
+		obs_data_set_string(item, "key", key.c_str());
+		std::string title = key;
+		for (const GroupDef &def : GROUP_DEFS) {
+			if (key == def.key) {
+				title = def.one;
+				break;
+			}
+		}
+		const size_t mark = title.find("%zu ");
+		if (mark != std::string::npos)
+			title.erase(mark, 4);
+		obs_data_set_string(item, "name", title.c_str());
+		obs_data_array_push_back(keptList, item);
+		obs_data_release(item);
+	}
+	obs_data_set_array(page, "kept", keptList);
+	obs_data_array_release(keptList);
 
 	long long testScenes = 0;
 	long long emptyScenes = 0;
@@ -1879,9 +2193,13 @@ static void goToSource(const std::string &uuid)
 struct PcSampler {
 	bool haveCpu = false;
 	bool haveBrowser = false;
+	bool haveGpu = false;
 	double cpu = 0.0;
 	double browserCpu = 0.0;
 	double browserMemory = 0.0;
+	double gpu = 0.0;       /* busiest 3D engine of the graphics card, percent */
+	double gpuEncode = 0.0; /* its video encoder, percent */
+	double gpuMemory = 0.0; /* graphics memory in use, bytes */
 
 #ifdef _WIN32
 	uint64_t lastIdle = 0;
@@ -1889,6 +2207,96 @@ struct PcSampler {
 	bool primed = false;
 	uint64_t lastWall = 0;
 	std::map<unsigned long, uint64_t> lastTimes;
+	PDH_HQUERY gpuQuery = nullptr;
+	PDH_HCOUNTER gpuCounter = nullptr;
+	PDH_HCOUNTER gpuMemoryCounter = nullptr;
+
+	/* Windows reports graphics card use through its performance counters,
+	 * the same numbers Task Manager shows. */
+	void openGpu()
+	{
+		if (gpuQuery)
+			return;
+		if (PdhOpenQueryW(nullptr, 0, &gpuQuery) != ERROR_SUCCESS) {
+			gpuQuery = nullptr;
+			return;
+		}
+		if (PdhAddEnglishCounterW(gpuQuery, L"\\GPU Engine(*)\\Utilization Percentage", 0, &gpuCounter) !=
+		    ERROR_SUCCESS)
+			gpuCounter = nullptr;
+		if (PdhAddEnglishCounterW(gpuQuery, L"\\GPU Adapter Memory(*)\\Dedicated Usage", 0,
+					  &gpuMemoryCounter) != ERROR_SUCCESS)
+			gpuMemoryCounter = nullptr;
+		PdhCollectQueryData(gpuQuery);
+	}
+
+	void closeGpu()
+	{
+		if (gpuQuery)
+			PdhCloseQuery(gpuQuery);
+		gpuQuery = nullptr;
+		gpuCounter = nullptr;
+		gpuMemoryCounter = nullptr;
+	}
+
+	/* Reads every instance of one counter into name and value pairs. */
+	static bool readCounter(PDH_HCOUNTER counter, std::vector<std::pair<std::wstring, double>> &out)
+	{
+		if (!counter)
+			return false;
+		DWORD size = 0;
+		DWORD count = 0;
+		if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, nullptr) !=
+		    (PDH_STATUS)PDH_MORE_DATA)
+			return false;
+		std::vector<unsigned char> buffer(size);
+		auto *items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W *>(buffer.data());
+		if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, items) != ERROR_SUCCESS)
+			return false;
+		for (DWORD i = 0; i < count; i++) {
+			if (items[i].FmtValue.CStatus != PDH_CSTATUS_VALID_DATA &&
+			    items[i].FmtValue.CStatus != PDH_CSTATUS_NEW_DATA)
+				continue;
+			out.push_back({items[i].szName ? items[i].szName : L"", items[i].FmtValue.doubleValue});
+		}
+		return true;
+	}
+
+	void sampleGpu()
+	{
+		haveGpu = false;
+		if (!gpuQuery || !gpuCounter || PdhCollectQueryData(gpuQuery) != ERROR_SUCCESS)
+			return;
+
+		/* One line per program per engine. Add the programs together,
+		 * then take the busiest engine, as Task Manager does. */
+		std::vector<std::pair<std::wstring, double>> values;
+		if (!readCounter(gpuCounter, values))
+			return;
+		std::map<std::wstring, double> engines;
+		for (const auto &value : values) {
+			const size_t at = value.first.find(L"_luid_");
+			engines[at == std::wstring::npos ? value.first : value.first.substr(at)] += value.second;
+		}
+		double render = 0.0;
+		double encode = 0.0;
+		for (const auto &engine : engines) {
+			if (engine.first.find(L"engtype_VideoEncode") != std::wstring::npos)
+				encode = std::max(encode, engine.second);
+			else if (engine.first.find(L"engtype_3D") != std::wstring::npos)
+				render = std::max(render, engine.second);
+		}
+		gpu = std::min(100.0, render);
+		gpuEncode = std::min(100.0, encode);
+
+		values.clear();
+		gpuMemory = 0.0;
+		if (readCounter(gpuMemoryCounter, values)) {
+			for (const auto &value : values)
+				gpuMemory = std::max(gpuMemory, value.second);
+		}
+		haveGpu = true;
+	}
 
 	static uint64_t ticks(const FILETIME &t)
 	{
@@ -1961,9 +2369,12 @@ struct PcSampler {
 		}
 		lastWall = wall;
 		primed = true;
+		sampleGpu();
 	}
 #else
 	void sample() {}
+	void openGpu() {}
+	void closeGpu() {}
 #endif
 };
 
@@ -1992,6 +2403,19 @@ struct TestState {
 	uint64_t startTime = 0;
 	SceneResult current;
 	TestResult result;
+
+	/* The one-at-a-time pass over the browser sources, after the scenes. */
+	bool browserPhase = false;
+	std::vector<BrowserJob> jobs;
+	size_t job = 0;
+	int jobTick = 0;
+	obs_source_t *probe = nullptr; /* the page being measured */
+	double baseCpu = 0.0;
+	double baseMemory = 0.0;
+	double probeCpu = 0.0;
+	double probeMemory = 0.0;
+	QPointer<QLabel> browserStatus;
+
 	QPointer<QDialog> dialog;
 	QPointer<QProgressBar> bar;
 	QPointer<QLabel> timeLeft;
@@ -2058,6 +2482,13 @@ static void takeSample(double obsCpu)
 		r.browserCpu += test.pc.browserCpu;
 		r.browserMemory += test.pc.browserMemory;
 	}
+	if (test.pc.haveGpu) {
+		r.haveGpu = true;
+		r.gpu += test.pc.gpu;
+		r.gpuPeak = std::max(r.gpuPeak, test.pc.gpu);
+		r.gpuEncode += test.pc.gpuEncode;
+		r.vramUsed += test.pc.gpuMemory;
+	}
 	const double totalMemory = (double)os_get_sys_total_size();
 	if (totalMemory > 0.0)
 		r.ramUsed += 100.0 * (1.0 - (double)os_get_sys_free_size() / totalMemory);
@@ -2097,6 +2528,9 @@ static void finishScene()
 		r.pcCpu /= n;
 		r.browserCpu /= n;
 		r.browserMemory /= n;
+		r.gpu /= n;
+		r.gpuEncode /= n;
+		r.vramUsed /= n;
 		r.ramUsed /= n;
 		r.obsMemory /= n;
 		r.fps /= n;
@@ -2138,10 +2572,80 @@ static void beginScene()
 	obs_frontend_set_current_scene(scene);
 }
 
+static void removeProbe()
+{
+	if (!test.probe)
+		return;
+	obs_source_dec_showing(test.probe);
+	obs_source_release(test.probe);
+	test.probe = nullptr;
+}
+
+/* Loads one page on its own, out of sight and silent, so the extra CPU and
+ * memory it needs can be measured. The streamer's own source isn't touched. */
+static void addProbe(const BrowserJob &job)
+{
+	obs_data_t *settings = obs_data_create();
+	obs_data_apply(settings, job.settings);
+	obs_data_set_bool(settings, "shutdown", false);
+	obs_data_set_bool(settings, "restart_when_active", false);
+	obs_data_set_bool(settings, "reroute_audio", true);
+	test.probe = obs_source_create_private("browser_source", "Tune-Up test", settings);
+	obs_data_release(settings);
+	if (test.probe) {
+		obs_source_set_muted(test.probe, true);
+		obs_source_inc_showing(test.probe);
+	}
+}
+
+/* One second of the one-at-a-time pass. Returns false when it is done. */
+static bool browserTick()
+{
+	if (test.job >= test.jobs.size())
+		return false;
+	test.jobTick++;
+	const double cpu = test.pc.haveBrowser ? test.pc.browserCpu : 0.0;
+	const double memory = test.pc.haveBrowser ? test.pc.browserMemory : 0.0;
+
+	if (test.jobTick <= BROWSER_BASE_SECONDS) {
+		if (test.jobTick == 1) {
+			test.baseCpu = 0.0;
+			test.baseMemory = 0.0;
+			test.probeCpu = 0.0;
+			test.probeMemory = 0.0;
+		}
+		test.baseCpu += cpu / (double)BROWSER_BASE_SECONDS;
+		test.baseMemory += memory / (double)BROWSER_BASE_SECONDS;
+		if (test.jobTick == BROWSER_BASE_SECONDS)
+			addProbe(test.jobs[test.job]);
+	} else if (test.jobTick > BROWSER_BASE_SECONDS + BROWSER_LOAD_SECONDS) {
+		test.probeCpu += cpu / (double)BROWSER_MEASURE_SECONDS;
+		test.probeMemory += memory / (double)BROWSER_MEASURE_SECONDS;
+	}
+
+	if (test.jobTick >= BROWSER_JOB_SECONDS) {
+		BrowserCost cost;
+		cost.name = test.jobs[test.job].name;
+		cost.uuids = test.jobs[test.job].uuids;
+		cost.cpu = std::max(0.0, test.probeCpu - test.baseCpu);
+		cost.memory = std::max(0.0, test.probeMemory - test.baseMemory);
+		if (test.probe)
+			test.result.browsers.push_back(cost);
+		removeProbe();
+		test.job++;
+		test.jobTick = 0;
+		if (test.job >= test.jobs.size()) {
+			test.result.browsersMeasured = true;
+			return false;
+		}
+	}
+	return true;
+}
+
 static void updateProgress()
 {
 	const int perScene = SETTLE_SECONDS + test.result.secondsPerScene;
-	const int total = perScene * (int)test.scenes.size();
+	const int total = perScene * (int)test.scenes.size() + BROWSER_JOB_SECONDS * (int)test.jobs.size();
 	const int left = std::max(0, total - test.totalElapsed);
 	if (test.bar) {
 		test.bar->setRange(0, total);
@@ -2149,10 +2653,25 @@ static void updateProgress()
 	}
 	if (test.timeLeft)
 		test.timeLeft->setText(QString("%1:%2 left").arg(left / 60).arg(left % 60, 2, 10, QChar('0')));
+	if (test.browserStatus) {
+		if (test.jobs.empty()) {
+			test.browserStatus->setText("None to measure");
+		} else if (!test.browserPhase) {
+			test.browserStatus->setText("Waiting");
+		} else if (test.job < test.jobs.size()) {
+			QString name = QString::fromUtf8(test.jobs[test.job].name.c_str());
+			if (name.size() > 28)
+				name = name.left(27) + QString::fromUtf8("\xE2\x80\xA6");
+			test.browserStatus->setText(
+				QString("%1 of %2: %3").arg(test.job + 1).arg(test.jobs.size()).arg(name));
+		}
+	}
 	if (!test.sceneStatus)
 		return;
 	if (test.waiting) {
 		test.sceneStatus->setText("Starting your stream");
+	} else if (test.browserPhase) {
+		test.sceneStatus->setText("Done");
 	} else if (test.index < test.scenes.size()) {
 		QString name = QString::fromUtf8(obs_source_get_name(test.scenes[test.index]));
 		if (name.size() > 34)
@@ -2181,6 +2700,9 @@ static void finishTest(bool stopped, bool showResults)
 		os_cpu_usage_info_destroy(test.cpu);
 		test.cpu = nullptr;
 	}
+	test.pc.closeGpu();
+	removeProbe();
+	releaseBrowserJobs(test.jobs);
 
 	if (test.original) {
 		if (showResults)
@@ -2252,6 +2774,15 @@ static void onTestTick()
 	const double obsCpu = test.cpu ? os_cpu_usage_info_query(test.cpu) : 0.0;
 	test.pc.sample();
 
+	if (test.browserPhase) {
+		if (!browserTick()) {
+			finishTest(false, true);
+			return;
+		}
+		updateProgress();
+		return;
+	}
+
 	if (test.elapsed == SETTLE_SECONDS) {
 		readCounters(test.startFrames, test.startMissed, test.startEncoderFrames, test.startSkipped,
 			     test.startStreamFrames, test.startDropped, test.startBytes);
@@ -2264,7 +2795,18 @@ static void onTestTick()
 		finishScene();
 		test.index++;
 		if (test.index >= test.scenes.size()) {
-			finishTest(false, true);
+			/* Scenes are done. Go back to the starting scene and measure
+			 * the browser sources one at a time, where that can be read. */
+			if (test.jobs.empty() || !test.pc.haveBrowser) {
+				finishTest(false, true);
+				return;
+			}
+			if (test.original)
+				obs_frontend_set_current_scene(test.original);
+			test.browserPhase = true;
+			test.job = 0;
+			test.jobTick = 0;
+			updateProgress();
 			return;
 		}
 		beginScene();
@@ -2328,6 +2870,8 @@ static void showProgressWindow()
 	QLabel *sceneStatus = new QLabel(dialog);
 	layout->addWidget(stageRow(dialog, "#3DFF7A", "Settings scan", new QLabel("Done")));
 	layout->addWidget(stageRow(dialog, "#14D9C4", "Measuring scenes", sceneStatus));
+	QLabel *browserStatus = new QLabel(dialog);
+	layout->addWidget(stageRow(dialog, "#2E9BFF", "Browser sources, one at a time", browserStatus));
 	layout->addWidget(stageRow(dialog, "#4a505c", "Building report", new QLabel("Waiting")));
 
 	QLabel *note = new QLabel("Leave the PC alone until this finishes. Anything else you do on it is counted "
@@ -2355,6 +2899,7 @@ static void showProgressWindow()
 	test.bar = bar;
 	test.timeLeft = timeLeft;
 	test.sceneStatus = sceneStatus;
+	test.browserStatus = browserStatus;
 	test.timer = timer;
 
 	updateProgress();
@@ -2410,6 +2955,9 @@ static void startTest(bool live, int seconds, bool endStream)
 	obs_enum_scenes(sceneEnum, &scan);
 	obs_enum_sources(inputEnum, &scan);
 	test.snapshot = buildSnapshot(scan);
+	if (CAN_MEASURE_BROWSERS)
+		test.jobs = collectBrowserJobs(scan);
+	test.pc.openGpu();
 
 	obs_video_info ovi = {};
 	if (obs_get_video_info(&ovi) && ovi.fps_den)
@@ -2539,6 +3087,25 @@ static void onPageMessage(const QString &title)
 
 	if (command == "goto") {
 		goToSource(ids[0].toStdString());
+		return;
+	}
+
+	if (command == "keep" || command == "unkeep" || command == "keepcard" || command == "unkeepcard") {
+		for (const QString &id : ids) {
+			const std::string value = id.toStdString();
+			if (command == "keep")
+				keptUuids.insert(value);
+			else if (command == "unkeep")
+				keptUuids.erase(value);
+			else if (command == "keepcard")
+				keptCards.insert(value);
+			else
+				keptCards.erase(value);
+		}
+		saveHidden();
+		/* Scan again so the suggestions follow the change. */
+		if (tuneUpWindow)
+			QTimer::singleShot(0, tuneUpWindow, []() { runSettingsScan(nullptr); });
 		return;
 	}
 

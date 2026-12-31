@@ -30,6 +30,12 @@ GNU General Public License for more details.
   (TU.sources || []).forEach(function (s) {
     sourceInfo[s.id] = s;
   });
+  var kept = {};
+  var keptCards = {};
+  (TU.kept || []).forEach(function (k) {
+    if (k.id) kept[k.id] = true;
+    if (k.key) keptCards[k.key] = true;
+  });
   var speed = TU.speedUp > 0 ? { down: TU.speedDown, up: TU.speedUp } : null;
   var sortKey = 'ms';
   var sortDown = true;
@@ -78,7 +84,8 @@ GNU General Public License for more details.
     var a = {
       pcCpu: 0, pcPeak: 0, obsCpu: 0, brCpu: 0, ram: 0, obsMem: 0, brMem: 0, fps: 0, ms: 0, msWorst: 0,
       frames: 0, missed: 0, encFrames: 0, skipped: 0, netFrames: 0, dropped: 0, mbps: 0,
-      havePc: scenes.length > 0, haveBr: scenes.length > 0
+      gpu: 0, gpuPeak: 0, gpuEnc: 0, vram: 0,
+      havePc: scenes.length > 0, haveBr: scenes.length > 0, haveGpu: scenes.length > 0
     };
     scenes.forEach(function (s) {
       a.pcCpu += s.pcCpu;
@@ -100,8 +107,13 @@ GNU General Public License for more details.
       a.mbps += s.mbps || 0;
       a.havePc = a.havePc && s.havePc;
       a.haveBr = a.haveBr && s.haveBr;
+      a.haveGpu = a.haveGpu && !!s.haveGpu;
+      a.gpu += s.gpu || 0;
+      a.gpuPeak = Math.max(a.gpuPeak, s.gpuPeak || 0);
+      a.gpuEnc += s.gpuEnc || 0;
+      a.vram = Math.max(a.vram, s.vram || 0);
     });
-    ['pcCpu', 'obsCpu', 'brCpu', 'ram', 'fps', 'ms', 'mbps'].forEach(function (k) {
+    ['pcCpu', 'obsCpu', 'brCpu', 'ram', 'fps', 'ms', 'mbps', 'gpu', 'gpuEnc'].forEach(function (k) {
       a[k] /= n;
     });
     a.missedPct = pct(a.missed, a.frames);
@@ -111,6 +123,7 @@ GNU General Public License for more details.
     a.droppedPct = a.live ? pct(a.dropped, a.netFrames) : null;
     a.mbpsLive = a.live ? a.mbps : null;
     a.uploadPct = a.live && speed ? Math.min(100, pct(a.mbps, speed.up)) : null;
+    a.vramPct = a.haveGpu && run.vramTotal > 0 ? Math.min(100, pct(a.vram, run.vramTotal)) : null;
     a.obsMemPct = run.ramTotal > 0 ? pct(a.obsMem, run.ramTotal) : null;
     a.brMemPct = run.ramTotal > 0 && a.haveBr ? pct(a.brMem, run.ramTotal) : null;
     return a;
@@ -126,7 +139,25 @@ GNU General Public License for more details.
         high: a.missedPct >= 5 || drawShare >= 1,
         text: 'OBS took up to ' + fix(a.msWorst, 1) + ' ms to draw a frame' +
           (a.budget ? ' of the ' + fix(a.budget, 1) + ' ms it has' : '') + ' and missed ' + fix(a.missedPct, 1) +
-          '% of frames. In OBS, fewer filters and heavy sources, or a lower resolution or frame rate, reduce this.'
+          '% of frames. In OBS, fewer filters and heavy sources' +
+          (keptCards.video_scale ? ', or a lower frame rate,' : ', or a lower resolution or frame rate,') + ' reduce this.'
+      });
+    }
+    if (a.haveGpu && a.gpuPeak >= 92) {
+      found.push({
+        name: 'Graphics card',
+        high: a.gpuPeak >= 98,
+        text: 'The graphics card peaked at ' + fix(a.gpuPeak, 0) + '%. A game takes most of that when one is running. ' +
+          'In OBS, fewer filters and browser sources' +
+          (keptCards.video_scale ? '' : ', a lower output resolution') + ' and a lower frame rate leave it more room.'
+      });
+    }
+    if (a.vramPct !== null && a.vramPct >= 90) {
+      found.push({
+        name: 'Graphics memory',
+        high: a.vramPct >= 97,
+        text: 'The graphics card\'s memory was ' + fix(a.vramPct, 0) + '% full. In OBS, smaller images and videos, ' +
+          'and unloading them when they aren\'t shown, free it up.'
       });
     }
     if ((a.havePc && a.pcPeak >= 92) || (a.skippedPct !== null && a.skippedPct >= 1)) {
@@ -168,7 +199,8 @@ GNU General Public License for more details.
 
   function estimateText() {
     var per = byId('per');
-    var seconds = (TU.testScenes || 0) * ((per ? parseInt(per.value, 10) : TU.testSeconds) + (TU.settle || 0));
+    var seconds = (TU.testScenes || 0) * ((per ? parseInt(per.value, 10) : TU.testSeconds) + (TU.settle || 0)) +
+      (TU.browserJobs || 0) * (TU.browserJobSeconds || 0);
     return seconds < 90 ? seconds + ' seconds' : Math.round(seconds / 60) + ' minutes';
   }
 
@@ -191,7 +223,9 @@ GNU General Public License for more details.
       '<button id="offlineBtn" class="plain3">Offline Test</button>' +
       '<button id="liveBtn" class="go3">Live Test</button></div>' +
       '<div class="advice">A test switches through your ' + (TU.testScenes || 0) + ' scenes and measures each one, ' +
-      'about <b id="est"></b> in total.' + empty + '</div>' +
+      'about <b id="est"></b> in total.' + empty +
+      (TU.browserJobs ? ' Then it loads each of your ' + TU.browserJobs + ' browser pages on its own, out of sight ' +
+        'and silent, to see what each one costs.' : '') + '</div>' +
       '<div class="advice">Leave the PC alone until it finishes. Anything else you do on it is counted in the ' +
       'CPU numbers. Anything set to react to a scene change will run.</div>' +
       '<div class="rowline"><label class="per">Time per scene <select id="per">' + options + '</select></label>' +
@@ -325,7 +359,8 @@ GNU General Public License for more details.
     }
     h += '<div class="stats four">' +
       (a.havePc ? tile(fix(a.pcCpu, 0) + '%', 'CPU', level(a.pcPeak, 80, 92)) : tile(fix(a.obsCpu, 0) + '%', 'OBS CPU')) +
-      tile(fix(a.ms, 1), 'ms per frame', a.budget ? level(a.msWorst / a.budget, 0.5, 0.8) : '') +
+      (a.haveGpu ? tile(fix(a.gpu, 0) + '%', 'GPU', level(a.gpuPeak, 85, 95))
+        : tile(fix(a.ms, 1), 'ms per frame', a.budget ? level(a.msWorst / a.budget, 0.5, 0.8) : '')) +
       tile(fix(a.ram, 0) + '%', 'RAM', level(a.ram, 85, 93)) +
       tile(a.mbpsLive === null ? '<span class="dim">\u2013</span>' : fix(a.mbpsLive, 1), 'Mbps stream') + '</div>';
     box.innerHTML = h;
@@ -373,7 +408,7 @@ GNU General Public License for more details.
     var bySource = {};
     (run.scenes || []).forEach(function (scene) {
       (scene.src || []).forEach(function (s) {
-        if (hidden[s.id]) return;
+        if (hidden[s.id] || kept[s.id]) return;
         var ms = s.cpu + s.gpu;
         var item = bySource[s.id] || (bySource[s.id] = { id: s.id, name: s.name, type: s.type, worst: 0, scenes: [] });
         if (ms >= budget * 0.06) item.scenes.push(scene.name);
@@ -391,8 +426,9 @@ GNU General Public License for more details.
       var sev = share >= 0.25 ? 'high' : share >= 0.12 ? 'medium' : 'low';
       h += '<div class="card ' + sev + '"><div class="row"><div class="title" data-uuids="' + esc(s.id) +
         '" data-scenes="' + esc(s.scenes.join(', ')) + '"><a class="src">' + esc(info ? info.name : s.name) +
-        '</a> costs up to ' + fix(s.worst, 2) + ' ms per frame</div><div class="tag t-' + sev + '">' + sev +
-        '</div></div><div class="advice">Measured in ' + s.scenes.length +
+        '</a> costs up to ' + fix(s.worst, 2) + ' ms per frame</div><div class="right" data-uuids="' + esc(s.id) +
+        '"><button class="keep" title="I won\'t change this. Leave it out of the suggestions.">Keep</button>' +
+        '<div class="tag t-' + sev + '">' + sev + '</div></div></div><div class="advice">Measured in ' + s.scenes.length +
         (s.scenes.length === 1 ? ' scene' : ' scenes') + ' of run ' + run.n + ', out of ' + fix(budget, 1) +
         ' ms per frame.' + (info ? '' : ' This source is no longer in OBS.') + '</div>';
       if (info) {
@@ -402,6 +438,24 @@ GNU General Public License for more details.
       }
       h += '</div>';
     });
+    browserRows(run).forEach(function (b) {
+      var ids = b.ids.split(',');
+      if (ids.every(function (id) { return kept[id]; })) return;
+      var heavyCpu = b.cpu >= 2, heavyMem = b.mem >= 400 * 1048576;
+      if (!heavyCpu && !heavyMem) return;
+      var sev = b.cpu >= 5 || b.mem >= 800 * 1048576 ? 'medium' : 'low';
+      h += '<div class="card ' + sev + '"><div class="row"><div class="title" data-uuids="' + esc(b.ids) +
+        '"><a class="src">' + esc(b.name) + '</a> uses ' + fix(b.cpu, 1) + '% CPU and ' + bytes(b.mem) +
+        ' on its own</div><div class="right" data-uuids="' + esc(b.ids) +
+        '"><button class="keep" title="I won\'t change this. Leave it out of the suggestions.">Keep</button>' +
+        '<div class="tag t-' + sev + '">' + sev + '</div></div></div><div class="advice">Measured by loading the page ' +
+        'by itself in run ' + run.n + '.' + (ids.length > 1 ? ' ' + ids.length + ' browser sources load this same page, ' +
+        'and each one costs this much again.' : '') + '</div><div class="advice">' +
+        (heavyCpu ? 'For CPU: lower the source\'s FPS in its properties, and turn on "Shutdown source when not ' +
+          'visible" so it only runs in scenes that show it. Pages with constant animation or video cost the most. ' : '') +
+        (heavyMem ? 'For memory: shutting it down when it isn\'t visible frees this while other scenes are live.' : '') +
+        '</div></div>';
+    });
     box.innerHTML = h;
   }
 
@@ -409,7 +463,7 @@ GNU General Public License for more details.
   /* Last test                                                         */
 
   var COLUMNS = [
-    ['name', 'Scene'], ['ms', 'Draw time'], ['missed', 'Frames missed'], ['obsCpu', 'OBS CPU'], ['pcCpu', 'PC CPU'],
+    ['name', 'Scene'], ['ms', 'Draw time'], ['missed', 'Frames missed'], ['obsCpu', 'OBS CPU'], ['pcCpu', 'PC CPU'], ['gpu', 'GPU'],
     ['top', 'Heaviest sources to draw (ms per frame)']
   ];
 
@@ -433,6 +487,34 @@ GNU General Public License for more details.
     return worst;
   }
 
+  /* The one-at-a-time pass: what each browser page costs by itself. */
+  function browserRows(run) {
+    return (run.browsers || []).filter(function (b) {
+      return !b.ids.split(',').every(function (id) { return hidden[id]; });
+    }).sort(function (x, y) { return y.cpu - x.cpu || y.mem - x.mem; });
+  }
+
+  function browserTable(run) {
+    if (!run.browsersMeasured && !(run.browsers || []).length) return '';
+    var rows = browserRows(run);
+    if (!rows.length) return '';
+    var h = '<div class="title" style="margin-top:14px">Browser sources, one at a time</div>' +
+      '<div class="advice">Each page was loaded on its own, out of sight, to see what it adds. Small numbers can be ' +
+      'off by a little, because everything else on the PC keeps running.' +
+      (run.browsersMeasured ? '' : ' The test was stopped before every page was measured.') + '</div>' +
+      '<table id="browserTable"><tr><th>Browser source</th><th>CPU</th><th>Memory</th></tr>';
+    rows.forEach(function (b, i) {
+      var copies = b.ids.split(',').length;
+      h += '<tr' + (i >= 8 ? ' class="more"' : '') + '><td><span data-uuids="' + esc(b.ids) + '"><a class="src">' +
+        esc(b.name) + '</a>' + (copies > 1 ? ' <span class="dim">and ' + (copies - 1) + ' more with the same page</span>' : '') +
+        '</span></td><td class="' + level(b.cpu, 2, 5) + '">' + fix(b.cpu, 1) + '%</td><td class="' +
+        level(b.mem, 400 * 1048576, 800 * 1048576) + '">' + bytes(b.mem) + '</td></tr>';
+    });
+    h += '</table>';
+    if (rows.length > 8) h += '<button id="moreBrowsers" class="plain">Show all ' + rows.length + ' browser sources</button>';
+    return h;
+  }
+
   function drawLast() {
     var box = byId('tu-last');
     if (!box) return;
@@ -449,7 +531,7 @@ GNU General Public License for more details.
       var src = sceneSources(s);
       return {
         s: s, src: src, name: s.name.toLowerCase(), ms: s.ms, missed: pct(s.missed, s.frames), obsCpu: s.obsCpu,
-        pcCpu: s.pcCpu, top: src.length ? src[0].cpu + src[0].gpu : 0
+        pcCpu: s.pcCpu, gpu: s.gpu || 0, top: src.length ? src[0].cpu + src[0].gpu : 0
       };
     });
     scenes.sort(function (x, y) {
@@ -467,6 +549,11 @@ GNU General Public License for more details.
       '</div><div class="stats">';
     if (a.havePc) h += tile(fix(a.pcCpu, 0) + '%', 'PC CPU, peak ' + fix(a.pcPeak, 0) + '%', level(a.pcPeak, 80, 92));
     h += tile(fix(a.obsCpu, 1) + '%', 'OBS CPU');
+    if (a.haveGpu) {
+      h += tile(fix(a.gpu, 0) + '%', 'Graphics card, peak ' + fix(a.gpuPeak, 0) + '%', level(a.gpuPeak, 85, 95));
+      h += tile(fix(a.gpuEnc, 0) + '%', 'Graphics card video encoder');
+      if (a.vramPct !== null) h += tile(fix(a.vramPct, 0) + '%', 'Graphics memory in use', level(a.vramPct, 85, 95));
+    }
     if (a.haveBr) h += tile(fix(a.brCpu, 1) + '%', 'Browser sources and docks CPU');
     h += tile(fix(a.ram, 0) + '%', 'PC memory in use', level(a.ram, 85, 93));
     h += tile(bytes(a.obsMem), 'OBS memory');
@@ -489,12 +576,15 @@ GNU General Public License for more details.
       if (impact) impact.textContent = ' \u00b7 hidden sources cost up to ' + fix(worst.ms, 2) + ' ms per frame in the last test';
     }
     h += '<div class="advice">' + (a.live ? '' : 'Not measured in an offline test: the encoder and the network. ') +
-      'GPU usage is not measured yet. Amber and red numbers are close to or at a limit. Browser sources do most ' +
-      'of their work in separate helper programs, so their draw cost below is only part of what they use.</div>';
+      (a.haveGpu ? 'Graphics card use covers everything on the PC, not only OBS. ' : 'Graphics card use could not be read on this PC. ') +
+      'Amber and red numbers are close to or at a limit. Browser sources do most of their work in separate helper ' +
+      'programs, so their draw cost in the scene table is only part of what they use.</div>';
+    h += browserTable(run);
 
     h += '<table id="sceneTable"><tr>';
     COLUMNS.forEach(function (c) {
       if (c[0] === 'pcCpu' && !a.havePc) return;
+      if (c[0] === 'gpu' && !a.haveGpu) return;
       h += '<th class="sort" data-key="' + c[0] + '">' + esc(c[1]) +
         (sortKey === c[0] ? (sortDown ? ' \u25be' : ' \u25b4') : '') + '</th>';
     });
@@ -506,6 +596,7 @@ GNU General Public License for more details.
         '</td><td class="' + (a.budget ? level(s.ms / a.budget, 0.5, 0.8) : '') + '">' + fix(s.ms, 1) + ' ms</td>' +
         '<td class="' + level(row.missed, 1, 5) + '">' + fix(row.missed, 1) + '%</td><td>' + fix(s.obsCpu, 1) + '%</td>';
       if (a.havePc) h += '<td class="' + level(s.pcPeak, 80, 92) + '">' + fix(s.pcCpu, 0) + '%</td>';
+      if (a.haveGpu) h += '<td class="' + level(s.gpuPeak || 0, 85, 95) + '">' + fix(s.gpu, 0) + '%</td>';
       h += '<td>';
       var shown = 0;
       row.src.forEach(function (c) {
@@ -524,6 +615,11 @@ GNU General Public License for more details.
     h += '</div></details>';
     box.innerHTML = h;
 
+    var moreB = byId('moreBrowsers');
+    if (moreB) moreB.addEventListener('click', function () {
+      byId('browserTable').className = 'all';
+      moreB.style.display = 'none';
+    });
     var more = byId('moreScenes');
     if (more) more.addEventListener('click', function () {
       showAllScenes = true;
@@ -711,6 +807,7 @@ GNU General Public License for more details.
     }
     var usage = [
       { name: 'CPU', color: '#338ced', values: sums.map(function (a) { return a.havePc ? a.pcCpu : a.obsCpu; }) },
+      { name: 'GPU', color: '#e76624', values: sums.map(function (a) { return a.haveGpu ? a.gpu : null; }) },
       { name: 'RAM', color: '#00a888', values: col('ram') },
       { name: 'Upload used by stream', color: '#d28e05', values: col('uploadPct') },
       { name: 'Browser CPU', color: '#e24d8b', dashed: true, values: sums.map(function (a) { return a.haveBr ? a.brCpu : null; }) }
@@ -726,7 +823,7 @@ GNU General Public License for more details.
     box.innerHTML =
       chart('Usage across your test runs', usage, shown, 100,
         'The dashed line is the browser sources\' share of CPU. Values shown are from run ' + last +
-        '. Green run labels are live tests, red are offline. GPU usage is not measured yet.') +
+        '. Green run labels are live tests, red are offline.') +
       chart('Frames and memory across your test runs', frames, shown, niceMax(frames.map(function (s) { return s.values; })),
         'The dashed line is the browser sources\' memory. Skipped and dropped frames and upload are only measured in a live test.');
   }
@@ -738,9 +835,34 @@ GNU General Public License for more details.
     var box = byId('tu-settings');
     var gear = byId('gear');
     if (!box || !gear) return;
-    var h = '<div class="card"><div class="title">Settings</div><table class="chg"><tr><td>Speed test (you entered)</td><td class="r">' +
-      (speed ? fix(speed.down, 0) + ' down \u00b7 ' + fix(speed.up, 0) + ' up' : 'Not entered') + '</td></tr></table>' +
-      '<div class="title" style="margin-top:10px">Saved runs</div>';
+    var pc = TU.pc || {};
+    var h = '<div class="card"><div class="title">Settings</div>';
+
+    h += '<div class="sub">This PC</div><table class="chg">' +
+      '<tr><td>Processor</td><td class="r">' + esc(pc.cpu || 'Unknown') +
+      (pc.cores ? ' \u00b7 ' + pc.cores + ' cores, ' + pc.threads + ' threads' : '') + '</td></tr>' +
+      '<tr><td>Memory</td><td class="r">' + (pc.ram ? bytes(pc.ram) : 'Unknown') + '</td></tr>' +
+      '<tr><td>Graphics card</td><td class="r">' + esc(pc.gpu || 'Unknown') +
+      (pc.vram ? ' \u00b7 ' + bytes(pc.vram) : '') + '</td></tr>' +
+      '<tr><td>Stream encoder in OBS</td><td class="r">' + esc(pc.encoder || 'Unknown') + '</td></tr></table>';
+
+    h += '<div class="sub">Speed test (you entered)</div><table class="chg"><tr><td>Download and upload</td><td class="r">' +
+      (speed ? fix(speed.down, 0) + ' down \u00b7 ' + fix(speed.up, 0) + ' up' : 'Not entered') + '</td></tr></table>';
+
+    h += '<div class="sub">Kept as is</div>';
+    var keptList = TU.kept || [];
+    if (!keptList.length)
+      h += '<div class="advice">Nothing yet. Press Keep on anything you won\'t change, and Tune-Up stops suggesting it.</div>';
+    else {
+      h += '<table class="chg">';
+      keptList.forEach(function (k) {
+        h += '<tr><td>' + esc(k.name) + '</td><td class="r"><button class="plain unkeep" data-id="' + esc(k.id || '') +
+          '" data-key="' + esc(k.key || '') + '">Stop keeping</button></td></tr>';
+      });
+      h += '</table>';
+    }
+
+    h += '<div class="sub">Saved runs</div>';
     if (!runs.length) h += '<div class="advice">No test has been run yet.</div>';
     else {
       h += '<table class="chg">';
@@ -779,6 +901,21 @@ GNU General Public License for more details.
   document.addEventListener('click', function (ev) {
     var t = ev.target;
     if (!t || !t.classList) return;
+    if (t.classList.contains('keep')) {
+      var keepHolder = t.closest('[data-uuids]');
+      if (keepHolder && keepHolder.getAttribute('data-uuids')) send('keep', keepHolder.getAttribute('data-uuids'));
+      return;
+    }
+    if (t.classList.contains('keepcard')) {
+      var keepCard = t.closest('[data-key]');
+      if (keepCard) send('keepcard', keepCard.getAttribute('data-key'));
+      return;
+    }
+    if (t.classList.contains('unkeep')) {
+      if (t.getAttribute('data-id')) send('unkeep', t.getAttribute('data-id'));
+      else if (t.getAttribute('data-key')) send('unkeepcard', t.getAttribute('data-key'));
+      return;
+    }
     if (t.classList.contains('scn')) {
       send('scene', t.getAttribute('data-scene'));
       return;
@@ -825,7 +962,19 @@ GNU General Public License for more details.
   var gearButton = byId('gear');
   if (gearButton) gearButton.addEventListener('click', function () {
     var box = byId('tu-settings');
-    box.style.display = box.style.display === 'block' ? 'none' : 'block';
+    var opening = box.style.display !== 'block';
+    if (!box.animate || calm) {
+      box.style.display = opening ? 'block' : 'none';
+      return;
+    }
+    if (opening) box.style.display = 'block';
+    var frames = opening
+      ? [{ opacity: 0, transform: 'translateY(-8px)' }, { opacity: 1, transform: 'none' }]
+      : [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(-8px)' }];
+    var motion = box.animate(frames, { duration: opening ? 280 : 140, easing: 'cubic-bezier(.2,.8,.2,1)' });
+    motion.onfinish = function () {
+      if (!opening) box.style.display = 'none';
+    };
   });
 
   drawAll();
