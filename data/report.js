@@ -798,6 +798,30 @@ GNU General Public License for more details.
     }
   });
 
+  /* Details sections open and close with a short slide instead of popping. */
+  var calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  document.addEventListener('click', function (ev) {
+    var summary = ev.target && ev.target.closest ? ev.target.closest('details.more > summary') : null;
+    if (!summary) return;
+    var box = summary.parentNode;
+    var body = box.querySelector('.dtext');
+    if (!body || !body.animate || calm) return;
+    ev.preventDefault();
+    if (box.getAttribute('data-moving')) return;
+    var opening = !box.open;
+    if (opening) box.open = true;
+    var full = body.scrollHeight + 'px';
+    var frames = opening
+      ? [{ height: '0px', opacity: 0 }, { height: full, opacity: 1 }]
+      : [{ height: full, opacity: 1 }, { height: '0px', opacity: 0 }];
+    box.setAttribute('data-moving', '1');
+    var motion = body.animate(frames, { duration: opening ? 280 : 140, easing: 'cubic-bezier(.2,.8,.2,1)' });
+    motion.onfinish = motion.oncancel = function () {
+      box.removeAttribute('data-moving');
+      if (!opening) box.open = false;
+    };
+  });
+
   var gearButton = byId('gear');
   if (gearButton) gearButton.addEventListener('click', function () {
     var box = byId('tu-settings');

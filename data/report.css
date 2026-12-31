@@ -73,3 +73,9 @@ margin-top:4px}
 .wbtns{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
 .wbtns .plain{margin-top:0}
 .wbtns button{padding:8px 18px;font-size:14px}
+details.more{margin-top:8px;border-top:1px solid #232831;padding-top:6px}
+details.more>summary{color:#8c95a3;font-size:12.5px;cursor:pointer;user-select:none}
+details.more>summary:hover{color:#14D9C4}
+.dtext{overflow:hidden;color:#c9d0da;font-size:13px}
+.dtext p{margin:6px 0 0}
+.dtext b{color:#e9edf2}

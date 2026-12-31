@@ -50,6 +50,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <cwchar>
 #include <map>
@@ -69,16 +70,18 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <tlhelp32.h>
+#include <powrprof.h>
 #include <psapi.h>
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "powrprof.lib")
 #endif
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-static const char *DISPLAY_VERSION = "beta 00.04.00";
+static const char *DISPLAY_VERSION = "beta 00.05.00";
 
 /* ------------------------------------------------------------------ */
 /* Data collected by the scan                                          */
@@ -465,6 +468,25 @@ static const GroupDef GROUP_DEFS[] = {
 	 "Each filter runs on every frame. Remove or disable any you don't need."},
 	{"slideshow", 12, "low", "1 image slide show", "%zu image slide shows",
 	 "Slide shows hold their images in memory. Trim the list or use smaller images."},
+	{"battery", 13, "medium", "This PC is running on battery", "This PC is running on battery",
+	 "Plug the PC in before you stream. On battery, Windows holds the processor and graphics card back to save "
+	 "power."},
+	{"power_saver", 13, "low", "Windows is using the Power saver plan", "Windows is using the Power saver plan",
+	 "Switch to Balanced or a performance plan before you stream: Control Panel > Power Options."},
+	{"game_dvr", 13, "low", "Windows is set to record games in the background",
+	 "Windows is set to record games in the background",
+	 "Turn it off in Windows Settings > Gaming > Captures (\"Record what happened\" or \"Record in the background "
+	 "while I'm playing a game\"). OBS recommends this."},
+	{"game_mode", 13, "low", "Game Mode is turned off in Windows", "Game Mode is turned off in Windows",
+	 "Turn it on in Windows Settings > Gaming > Game Mode. OBS recommends leaving it on with current versions of "
+	 "Windows."},
+	{"not_admin", 13, "low", "OBS is not running as administrator", "OBS is not running as administrator",
+	 "If a game ever makes OBS miss frames, run OBS as administrator: right-click the OBS shortcut > Properties > "
+	 "Compatibility > Run this program as an administrator."},
+	{"hags", 13, "info", "Hardware-accelerated GPU scheduling is turned on",
+	 "Hardware-accelerated GPU scheduling is turned on",
+	 "Nothing to change unless OBS is having trouble. If you get rendering lag or encoder errors, turn it off as "
+	 "a test in Windows Settings > System > Display > Graphics, then restart the PC."},
 	{"uptime", 13, "low", "This PC hasn't had a fresh start in a while",
 	 "This PC hasn't had a fresh start in a while",
 	 "The longer Windows runs, the more leftovers build up in memory and in drivers. Before a stream, use "
@@ -542,26 +564,144 @@ static std::string targetLabel(const SourceInfo &s)
 	return t;
 }
 
-/* How long since Windows last started fresh, in seconds, and whether Fast
- * Startup is on. With Fast Startup, Shut down saves Windows to disk and
- * loads it back, so the time keeps counting; only Restart resets it.
- * Returns false where this can't be read. */
-static bool readUptime(uint64_t &seconds, bool &fastStartup)
-{
+/* The Windows settings Tune-Up looks at. Each one is only reported when it
+ * is in the state that can cause trouble for a stream. */
+struct WindowsState {
+	bool known = false;  /* false where none of this can be read */
+	uint64_t uptime = 0; /* seconds since Windows last started fresh */
+	bool fastStartup = false;
+	bool gameModeOff = false;
+	bool backgroundRecording = false;
+	bool gpuScheduling = false;
+	bool notAdmin = false;
+	bool onBattery = false;
+	bool powerSaver = false;
+};
+
 #ifdef _WIN32
-	seconds = GetTickCount64() / 1000;
-	fastStartup = false;
-	DWORD value = 0;
+static bool readSetting(HKEY root, const wchar_t *path, const wchar_t *name, DWORD &value)
+{
 	DWORD size = sizeof(value);
-	if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power",
-			 L"HiberbootEnabled", RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS)
-		fastStartup = value != 0;
-	return true;
-#else
-	seconds = 0;
-	fastStartup = false;
-	return false;
+	return RegGetValueW(root, path, name, RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS;
+}
 #endif
+
+static WindowsState readWindowsState()
+{
+	WindowsState w;
+#ifdef _WIN32
+	w.known = true;
+	DWORD value = 0;
+
+	/* With Fast Startup, Shut down saves Windows to disk and loads it
+	 * back, so this keeps counting; only Restart resets it. */
+	w.uptime = GetTickCount64() / 1000;
+	if (readSetting(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power",
+			L"HiberbootEnabled", value))
+		w.fastStartup = value != 0;
+
+	/* Game Mode is on unless it has been switched off. */
+	if (readSetting(HKEY_CURRENT_USER, L"Software\\Microsoft\\GameBar", L"AutoGameModeEnabled", value))
+		w.gameModeOff = value == 0;
+
+	if (readSetting(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR",
+			L"HistoricalCaptureEnabled", value))
+		w.backgroundRecording = value != 0;
+
+	if (readSetting(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", L"HwSchMode",
+			value))
+		w.gpuScheduling = value == 2;
+
+	HANDLE token = nullptr;
+	if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+		TOKEN_ELEVATION elevation = {};
+		DWORD length = 0;
+		if (GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &length))
+			w.notAdmin = elevation.TokenIsElevated == 0;
+		CloseHandle(token);
+	}
+
+	SYSTEM_POWER_STATUS power = {};
+	if (GetSystemPowerStatus(&power))
+		w.onBattery = power.ACLineStatus == 0;
+
+	/* The built-in Power saver plan. */
+	static const GUID POWER_SAVER = {0xa1841308, 0x3541, 0x4fab, {0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a}};
+	GUID *scheme = nullptr;
+	if (PowerGetActiveScheme(nullptr, &scheme) == ERROR_SUCCESS && scheme) {
+		w.powerSaver = memcmp(scheme, &POWER_SAVER, sizeof(GUID)) == 0;
+		LocalFree(scheme);
+	}
+#endif
+	return w;
+}
+
+/* The longer explanation behind each Windows card, shown under Details. */
+struct SettingDetails {
+	const char *key;
+	const char *does;
+	const char *helps;
+	const char *hurts;
+};
+
+static const SettingDetails SETTING_DETAILS[] = {
+	{"uptime",
+	 "This is how long Windows has been running since its last clean start. Fast Startup is a Windows setting "
+	 "that is on by default. With it on, Shut down signs you out and then saves the core of Windows and its "
+	 "drivers to disk instead of closing them, and the next power-on loads that saved copy back.",
+	 "The PC starts faster, mostly on older hard drives. On a fast SSD the difference is small.",
+	 "Windows and its drivers never get a clean start, so memory leaks, stuck drivers and half-finished updates "
+	 "carry over from day to day. For a streamer that can show up as cameras, capture cards or audio devices "
+	 "misbehaving, or performance that slowly gets worse. Restart always does a full clean start. To turn Fast "
+	 "Startup off: Control Panel > Power Options > Choose what the power buttons do > Turn on fast startup."},
+	{"battery",
+	 "On battery, Windows and the PC's own firmware lower the power the processor and graphics card are allowed "
+	 "to use, so the battery lasts longer.",
+	 "Longer battery life and less heat, which is what you want away from a desk.",
+	 "Encoding and drawing a stream need steady performance. On battery OBS can skip or miss frames even when CPU "
+	 "and GPU usage look low, because the parts are being held back."},
+	{"power_saver",
+	 "A power plan tells Windows how hard it may run the processor. Power saver keeps it slow to save energy.",
+	 "Less power use, heat and fan noise when the PC is doing light work.",
+	 "The processor is slow to speed up when a scene gets busy, which can cause encoder lag and skipped frames. "
+	 "Balanced is enough for most PCs."},
+	{"game_dvr",
+	 "Windows can keep recording your game in the background so you can save the last few minutes afterwards. "
+	 "It is part of Xbox Game Bar.",
+	 "Handy for saving a clip when you aren't streaming. OBS has its own Replay Buffer that does the same job.",
+	 "It runs a second video encoder the whole time you play. That uses the graphics card and the disk, and it "
+	 "can take an encoder session that OBS needs when you stream with NVENC."},
+	{"game_mode",
+	 "Game Mode tells Windows to favor the game you're playing. It holds back background work such as Windows "
+	 "Update and gives the game priority.",
+	 "On current Windows it works alongside OBS and keeps background jobs from interrupting a game mid-stream.",
+	 "In its first versions it starved OBS of the graphics card, which is why older guides say to turn it off. "
+	 "If a game uses nearly all of the graphics card, OBS can still fall behind with Game Mode on. Capping the "
+	 "game's frame rate fixes that better than turning Game Mode off."},
+	{"not_admin",
+	 "Windows shares the graphics card between every program. When OBS runs as administrator, it can ask "
+	 "Windows to reserve some of the graphics card for itself.",
+	 "Running as administrator keeps OBS drawing every frame when a game is using nearly all of the graphics "
+	 "card, which is the most common cause of rendering lag.",
+	 "As administrator, you can't drag files into OBS from programs that aren't also running as administrator, "
+	 "and some tools that control OBS may need to run as administrator too. If OBS never misses frames, you "
+	 "don't need it."},
+	{"hags",
+	 "Hardware-accelerated GPU scheduling lets the graphics card manage its own queue of work instead of "
+	 "Windows doing it on the processor.",
+	 "It can lower delay slightly in games, and frame generation features need it turned on.",
+	 "OBS's own help pages say it may cause performance problems and encoder failures with OBS. Results differ "
+	 "from PC to PC, so only change it if you have a problem: turn it off, restart, and run a test again to "
+	 "compare."},
+};
+
+static const SettingDetails *detailsFor(const char *key)
+{
+	for (const SettingDetails &d : SETTING_DETAILS) {
+		if (strcmp(d.key, key) == 0)
+			return &d;
+	}
+	return nullptr;
 }
 
 /* A PC that has run this long without a fresh start gets a card. */
@@ -587,17 +727,30 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 		add("video_scale", "OBS video settings", buf, "");
 	}
 
-	uint64_t uptime = 0;
-	bool fastStartup = false;
-	if (readUptime(uptime, fastStartup) && uptime >= UPTIME_FLAG_SECONDS) {
-		const unsigned long long days = uptime / 86400;
-		const unsigned long long hours = (uptime % 86400) / 3600;
-		snprintf(buf, sizeof(buf), "Running for %llu days, %llu %s%s", days, hours,
-			 hours == 1 ? "hour" : "hours",
-			 fastStartup ? ". Fast Startup is turned on in Windows, so shutting down each night does not "
-				       "reset this. Only Restart does"
-				     : "");
-		add("uptime", "Windows", buf, "");
+	const WindowsState win = readWindowsState();
+	if (win.known) {
+		if (win.uptime >= UPTIME_FLAG_SECONDS) {
+			const unsigned long long days = win.uptime / 86400;
+			const unsigned long long hours = (win.uptime % 86400) / 3600;
+			snprintf(buf, sizeof(buf), "Running for %llu days, %llu %s%s", days, hours,
+				 hours == 1 ? "hour" : "hours",
+				 win.fastStartup ? ". Fast Startup is turned on, so shutting down each night does not "
+						   "reset this. Only Restart does"
+						 : "");
+			add("uptime", "Windows", buf, "");
+		}
+		if (win.onBattery)
+			add("battery", "Windows", "Not plugged in right now", "");
+		if (win.powerSaver)
+			add("power_saver", "Windows", "Power plan: Power saver", "");
+		if (win.backgroundRecording)
+			add("game_dvr", "Windows", "Background recording is turned on", "");
+		if (win.gameModeOff)
+			add("game_mode", "Windows", "Game Mode: Off", "");
+		if (win.notAdmin)
+			add("not_admin", "OBS", "Started without administrator rights", "");
+		if (win.gpuScheduling)
+			add("hags", "Windows", "Turned on, which is the default on many PCs", "");
 	}
 
 	/* Separate sources of the same type pointing at the same thing. */
@@ -974,6 +1127,14 @@ static std::string buildReport(const ScanData &data, const std::vector<Group> &g
 			     "</b></summary>" + list + "</details>";
 		else
 			h += list;
+
+		/* Windows cards carry a longer explanation, closed until asked for. */
+		const SettingDetails *more = detailsFor(g.def->key);
+		if (more)
+			h += "<details class=\"more\"><summary>Details</summary><div class=\"dtext\"><p><b>What it "
+			     "does.</b> " +
+			     html(more->does) + "</p><p><b>How it can help.</b> " + html(more->helps) +
+			     "</p><p><b>How it can hurt.</b> " + html(more->hurts) + "</p></div></details>";
 		h += "</div>";
 	}
 
