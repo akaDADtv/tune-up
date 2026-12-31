@@ -81,7 +81,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
-static const char *DISPLAY_VERSION = "beta 00.05.00";
+static const char *DISPLAY_VERSION = "beta 00.05.01";
 
 /* ------------------------------------------------------------------ */
 /* Data collected by the scan                                          */
@@ -473,6 +473,11 @@ static const GroupDef GROUP_DEFS[] = {
 	 "power."},
 	{"power_saver", 13, "low", "Windows is using the Power saver plan", "Windows is using the Power saver plan",
 	 "Switch to Balanced or a performance plan before you stream: Control Panel > Power Options."},
+	{"usb_suspend", 13, "low", "Windows can power down USB devices to save energy",
+	 "Windows can power down USB devices to save energy",
+	 "Nothing to change if your cameras and capture cards behave. If one freezes, drops out or goes black, turn "
+	 "this off: Control Panel > Power Options > Change plan settings > Change advanced power settings > USB "
+	 "settings > USB selective suspend setting > Disabled."},
 	{"game_dvr", 13, "low", "Windows is set to record games in the background",
 	 "Windows is set to record games in the background",
 	 "Turn it off in Windows Settings > Gaming > Captures (\"Record what happened\" or \"Record in the background "
@@ -576,6 +581,7 @@ struct WindowsState {
 	bool notAdmin = false;
 	bool onBattery = false;
 	bool powerSaver = false;
+	bool usbSuspend = false; /* Windows may power down idle USB devices */
 };
 
 #ifdef _WIN32
@@ -630,6 +636,23 @@ static WindowsState readWindowsState()
 	GUID *scheme = nullptr;
 	if (PowerGetActiveScheme(nullptr, &scheme) == ERROR_SUCCESS && scheme) {
 		w.powerSaver = memcmp(scheme, &POWER_SAVER, sizeof(GUID)) == 0;
+
+		/* "USB selective suspend setting" in the plan's advanced
+		 * settings, for the power source in use right now. */
+		static const GUID USB_SETTINGS = {0x2a737441,
+						  0x1930,
+						  0x4402,
+						  {0x8d, 0x77, 0xb2, 0xbe, 0xbb, 0xa3, 0x08, 0xa3}};
+		static const GUID USB_SUSPEND = {0x48e6b7a6,
+						 0x50f5,
+						 0x4782,
+						 {0xa5, 0xd4, 0x53, 0xbb, 0x8f, 0x07, 0xe2, 0x26}};
+		DWORD suspend = 0;
+		const DWORD read =
+			w.onBattery ? PowerReadDCValueIndex(nullptr, scheme, &USB_SETTINGS, &USB_SUSPEND, &suspend)
+				    : PowerReadACValueIndex(nullptr, scheme, &USB_SETTINGS, &USB_SUSPEND, &suspend);
+		if (read == ERROR_SUCCESS)
+			w.usbSuspend = suspend != 0;
 		LocalFree(scheme);
 	}
 #endif
@@ -665,6 +688,13 @@ static const SettingDetails SETTING_DETAILS[] = {
 	 "Less power use, heat and fan noise when the PC is doing light work.",
 	 "The processor is slow to speed up when a scene gets busy, which can cause encoder lag and skipped frames. "
 	 "Balanced is enough for most PCs."},
+	{"usb_suspend",
+	 "USB selective suspend lets Windows cut power to a single USB device when it looks idle, while the rest of "
+	 "the PC stays on. It is on by default.",
+	 "It saves a little power, which matters most on a laptop running on battery.",
+	 "Windows doesn't always judge idle correctly. A webcam or capture card that isn't on screen at the moment "
+	 "can be put to sleep and then be slow to wake, freeze, show black, or disconnect and reconnect. On a desktop "
+	 "that is always plugged in, turning it off costs almost nothing."},
 	{"game_dvr",
 	 "Windows can keep recording your game in the background so you can save the last few minutes afterwards. "
 	 "It is part of Xbox Game Bar.",
@@ -743,6 +773,23 @@ static std::vector<Group> runChecks(const ScanData &data, const obs_video_info &
 			add("battery", "Windows", "Not plugged in right now", "");
 		if (win.powerSaver)
 			add("power_saver", "Windows", "Power plan: Power saver", "");
+		if (win.usbSuspend) {
+			/* Only worth a card when there is a camera or capture card
+			 * in this scene collection. */
+			size_t devices = 0;
+			for (obs_source_t *key : data.order) {
+				if (data.sources.at(key).id == "dshow_input")
+					devices++;
+			}
+			if (devices > 0) {
+				snprintf(
+					buf, sizeof(buf),
+					"USB selective suspend is turned on, and this scene collection has %zu camera or "
+					"capture card %s",
+					devices, devices == 1 ? "source" : "sources");
+				add("usb_suspend", "Windows", buf, "");
+			}
+		}
 		if (win.backgroundRecording)
 			add("game_dvr", "Windows", "Background recording is turned on", "");
 		if (win.gameModeOff)
