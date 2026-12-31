@@ -324,6 +324,8 @@ GNU General Public License for more details.
       'everyone\'s tests, not at any one streamer.</div>' +
       '<div class="where">Saying yes shares every test from now on. You can turn it off any time in Settings, ' +
       'the gear at the top right.</div>' +
+      '<div class="where">Tune-Up gives you a random ID number as a reference, and the results you send are ' +
+      'anonymous.</div>' +
       '<div class="wbtns"><button id="shareNo" class="plain">No thanks</button>' +
       '<button id="shareYes" class="go">Share with Dad</button></div>', 'sharewin');
     function answer(yes) {
